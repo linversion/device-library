@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import signal
 import subprocess
 import tempfile
 import time
@@ -29,14 +30,31 @@ class AndroidAdapter:
 
     @staticmethod
     def _run(args, timeout=90):
+        # Commands run in their own process group so a timeout can kill the
+        # whole group: an orphaned grandchild (e.g. qemu) would keep occupying
+        # the host process inventory and make pool capacity untrustworthy.
         try:
-            p = subprocess.run(args, capture_output=True, text=True, timeout=timeout,
-                               check=False)
+            p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 text=True, start_new_session=True)
+        except OSError as exc:
+            raise ObservationError("command result unknown: "+Path(args[0]).name) from exc
+        try:
+            out, _ = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+            raise ObservationError("command result unknown: "+Path(args[0]).name) from exc
         except (subprocess.SubprocessError, OSError) as exc:
             raise ObservationError("command result unknown: "+Path(args[0]).name) from exc
         if p.returncode:
             raise ObservationError("command failed: " + Path(args[0]).name)
-        return p.stdout
+        return out
 
     def adb_target(self, serial, *args, timeout=90):
         if not serial or serial.startswith("-"):
@@ -189,10 +207,15 @@ class AndroidAdapter:
     def start(self, device):
         spec = device["spec"]
         self.validate_registration("emulator", spec)
-        self.runner(["/usr/bin/env", "ANDROID_AVD_HOME="+str(Path(spec["avd_path"]).resolve().parent),
-                     "ANDROID_HOME="+str(Path(spec["sdk_root"]).resolve()),
-                     "ANDROID_SDK_ROOT="+str(Path(spec["sdk_root"]).resolve()),
-                     self.android, "emulator", "start", spec["avd_name"]])
+        command = ["/usr/bin/env", "ANDROID_AVD_HOME="+str(Path(spec["avd_path"]).resolve().parent),
+                   "ANDROID_HOME="+str(Path(spec["sdk_root"]).resolve()),
+                   "ANDROID_SDK_ROOT="+str(Path(spec["sdk_root"]).resolve()),
+                   self.android, "emulator", "start", spec["avd_name"]]
+        # `android emulator start` returns only when the emulator is fully
+        # started and ready; cold starts exceed the 90s default timeout.
+        if self.runner == self._run:
+            return self._run(command, timeout=900)
+        return self.runner(command)
 
     def stop(self, device, observation):
         self.runner([self.android, "emulator", "stop", observation["serial"]])

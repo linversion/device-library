@@ -868,11 +868,14 @@ class AdapterTests(unittest.TestCase):
 
     def test_wake_policy_read_receives_remaining_time_budget(self):
         calls=[]
-        def run(args, **kwargs):
-            calls.append((args,kwargs['timeout']))
-            out='inputRestricted=false dreaming=false' if 'policy' in args else '1'
-            return subprocess.CompletedProcess(args,0,stdout=out,stderr='')
-        with patch('device_library.adapter.subprocess.run',side_effect=run):
+        class FakePopen:
+            def __init__(self,args,**kwargs):
+                self.args=args;self.returncode=0
+            def communicate(self,timeout=None):
+                calls.append((self.args,timeout))
+                out='inputRestricted=false dreaming=false' if 'policy' in self.args else '1'
+                return (out,'')
+        with patch('device_library.adapter.subprocess.Popen',FakePopen):
             AndroidAdapter().recover(self.device('physical'),{'serial':'pixel','online':True},'wake')
         budgets=[timeout for args,timeout in calls if 'policy' in args]
         self.assertEqual(len(budgets),1)
