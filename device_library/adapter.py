@@ -29,32 +29,49 @@ class AndroidAdapter:
         self.runner = runner or self._run
 
     @staticmethod
-    def _run(args, timeout=90):
+    def _run(args, timeout=90, log=None):
         # Commands run in their own process group so a timeout can kill the
         # whole group: an orphaned grandchild (e.g. qemu) would keep occupying
         # the host process inventory and make pool capacity untrustworthy.
-        try:
-            p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                 text=True, start_new_session=True)
-        except OSError as exc:
-            raise ObservationError("command result unknown: "+Path(args[0]).name) from exc
-        try:
-            out, _ = p.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired as exc:
+        sink = None
+        if log is not None:
+            # A long-running start must not drain through a pipe: qemu's
+            # output fills the PIPE buffer and the emulator wedges on a
+            # blocked write, so append stdout and stderr to a log file.
             try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except OSError:
-                pass
+                Path(log).parent.mkdir(parents=True, exist_ok=True)
+                sink = open(log, "ab")
+            except OSError as exc:
+                raise ObservationError("command result unknown: "+Path(args[0]).name) from exc
+            stdout, stderr, text = sink, subprocess.STDOUT, False
+        else:
+            stdout, stderr, text = subprocess.PIPE, subprocess.PIPE, True
+        try:
             try:
-                p.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                pass
-            raise ObservationError("command result unknown: "+Path(args[0]).name) from exc
-        except (subprocess.SubprocessError, OSError) as exc:
-            raise ObservationError("command result unknown: "+Path(args[0]).name) from exc
-        if p.returncode:
-            raise ObservationError("command failed: " + Path(args[0]).name)
-        return out
+                p = subprocess.Popen(args, stdout=stdout, stderr=stderr,
+                                     text=text, start_new_session=True)
+            except OSError as exc:
+                raise ObservationError("command result unknown: "+Path(args[0]).name) from exc
+            try:
+                out, _ = p.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    p.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+                raise ObservationError("command result unknown: "+Path(args[0]).name) from exc
+            except (subprocess.SubprocessError, OSError) as exc:
+                raise ObservationError("command result unknown: "+Path(args[0]).name) from exc
+            if p.returncode:
+                raise ObservationError("command failed: " + Path(args[0]).name)
+            return out
+        finally:
+            if sink is not None:
+                sink.close()
 
     def adb_target(self, serial, *args, timeout=90):
         if not serial or serial.startswith("-"):
@@ -213,8 +230,11 @@ class AndroidAdapter:
                    self.android, "emulator", "start", spec["avd_name"]]
         # `android emulator start` returns only when the emulator is fully
         # started and ready; cold starts exceed the 90s default timeout.
+        # qemu output must go to a log file, not a pipe: a full PIPE buffer
+        # blocks qemu's writes and the emulator never comes online.
         if self.runner == self._run:
-            return self._run(command, timeout=900)
+            log = Path.home()/".device-library-runtime"/f"emulator-start-{spec['avd_name']}.log"
+            return self._run(command, timeout=900, log=log)
         return self.runner(command)
 
     def stop(self, device, observation):
