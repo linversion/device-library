@@ -67,6 +67,12 @@ reason `borrower_process_unknown`. Pre-upgrade records without an owner advertis
   `--no-idle` requests the current full tree without requiring a quiet UI; Android CLI 1.0.16261425 can exit successfully without
   writing output when continuous layout events prevent idle. After a missing output, layout is reobserved at most twice, one
   second apart, using fresh output paths; unreadable or invalid output fails immediately, and three missing outputs fail preparation.
+- Emulator starts spawn the SDK `emulator` binary in its own process group with an explicit GPU mode (registered `gpu`,
+  default `host`) because the Android CLI start wrapper cannot forward `-gpu`, and with `-gpu auto` qemu silently picks
+  llvmpipe software rendering and never boots in time. The start log is watched for `Selecting Vulkan device: llvmpipe`
+  within the same 900-second bound; a selection aborts the boot and is retried once, then fails naming software
+  rendering, and every non-ready exit kills the process group so no orphan qemu survives. Ready means the matching AVD's
+  adb transport reports `sys.boot_completed=1`.
 - Pixel 7 wake recovery uses WAKEUP and dismiss-keyguard, then reobserves keyguard policy (at most two seconds and 21 reads,
   100 ms apart) until explicit unlock evidence appears. Verification requires explicit `isStatusBarKeyguard`, `mShowingLockscreen`,
   `mKeyguardShowing` or `isKeyguardShowing=false` evidence without contradictory true/secure fields; on Android 15, absent those

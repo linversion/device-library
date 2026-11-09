@@ -84,7 +84,7 @@ class AdapterLifecycleTests(unittest.TestCase):
         self.assertEqual(lease['state'], 'active')
         self.assertEqual(request['selector']['serial'], 'emulator-5554')
         self.assertEqual(self.lib.count_claims(), 1)
-        for command in ('start', 'layout', 'sys.boot_completed', 'dumpsys'):
+        for command in ('-gpu', 'layout', 'sys.boot_completed', 'dumpsys'):
             self.assertTrue(any(command in args for args in self.calls), command)
         self.assertEqual(self.lib.renew(lease['id'], self.token)['state'], 'active')
         handoff = self.lib.return_lease(lease['id'], self.token, 'done')

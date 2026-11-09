@@ -30,19 +30,18 @@ class EmulatorStartTimeoutTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def test_start_passes_extended_timeout_and_log_file_to_real_runner(self):
-        calls = []
-        def spy(args, timeout=90, log=None):
-            calls.append((args, timeout, log))
-            return ''
-        with patch.object(AndroidAdapter, '_run', staticmethod(spy)):
+    def test_start_passes_extended_timeout_and_log_file_to_watched_spawn(self):
+        with patch.object(AndroidAdapter, '_start_watched', autospec=True,
+                          return_value='ready') as watch:
             AndroidAdapter().start(self.device)
-        starts = [(timeout, log) for args, timeout, log in calls
-                  if 'emulator' in args and 'start' in args]
-        self.assertEqual(len(starts), 1)
-        self.assertGreater(starts[0][0], 90)
+        self.assertEqual(watch.call_count, 1)
+        command, avd_name, log = watch.call_args.args[1:4]
+        timeout = watch.call_args.kwargs['timeout']
+        self.assertGreater(timeout, 90)
+        self.assertEqual(avd_name, 'Test')
+        self.assertEqual(command[-4:], ['-avd', 'Test', '-gpu', 'host'])
+        self.assertTrue(command[-5].endswith('/sdk/emulator/emulator'))
         # qemu output must not be piped: start redirects it to a log file.
-        log = Path(starts[0][1])
         self.assertEqual(log.name, 'emulator-start-Test.log')
         self.assertEqual(log.parent.name, '.device-library-runtime')
 

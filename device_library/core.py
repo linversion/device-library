@@ -264,6 +264,8 @@ class Library:
             raise Fault("unsupported_lock_policy")
         if kind == "emulator" and str(spec["avd_name"]).startswith("-"):
             raise Fault("invalid_avd_name")
+        if kind == "emulator" and "gpu" in spec and (not isinstance(spec["gpu"], str) or not spec["gpu"].strip() or spec["gpu"].startswith("-")):
+            raise Fault("invalid_gpu_mode")
         try:
             self.external(self.adapter.validate_registration, kind, spec)
         except (ObservationError, OSError, ValueError) as exc:

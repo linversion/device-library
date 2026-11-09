@@ -248,18 +248,130 @@ class AndroidAdapter:
     def start(self, device):
         spec = device["spec"]
         self.validate_registration("emulator", spec)
+        gpu = spec.get("gpu", "host")
+        if not isinstance(gpu, str) or not gpu.strip() or gpu.startswith("-"):
+            raise ObservationError("invalid gpu mode")
+        # The SDK emulator binary is launched directly because the Android CLI
+        # wrapper cannot forward -gpu: with the default `-gpu auto`, qemu here
+        # silently selects llvmpipe (CPU software rendering) and never boots in
+        # time, while `-gpu host` selects the hardware renderer.
         command = ["/usr/bin/env", "ANDROID_AVD_HOME="+str(Path(spec["avd_path"]).resolve().parent),
                    "ANDROID_HOME="+str(Path(spec["sdk_root"]).resolve()),
                    "ANDROID_SDK_ROOT="+str(Path(spec["sdk_root"]).resolve()),
-                   self.android, "emulator", "start", spec["avd_name"]]
-        # `android emulator start` returns only when the emulator is fully
-        # started and ready; cold starts exceed the 90s default timeout.
-        # qemu output must go to a log file, not a pipe: a full PIPE buffer
-        # blocks qemu's writes and the emulator never comes online.
-        if self.runner == self._run:
-            log = Path.home()/".device-library-runtime"/f"emulator-start-{spec['avd_name']}.log"
-            return self._run(command, timeout=900, log=log)
-        return self.runner(command)
+                   str(Path(spec["sdk_root"]).resolve()/"emulator"/"emulator"),
+                   "-avd", spec["avd_name"], "-gpu", gpu]
+        if self.runner != self._run:
+            return self.runner(command)
+        log = self._start_log(spec)
+        # A boot that still selects llvmpipe wedges for minutes, so it is cut
+        # short and retried once; a second llvmpipe selection (or a failing
+        # retry) names software rendering instead of a blanket timeout.
+        retried_llvmpipe = False
+        for _ in range(2):
+            try:
+                verdict = self._start_watched(command, spec["avd_name"], log, timeout=900)
+            except ObservationError as exc:
+                if retried_llvmpipe:
+                    raise ObservationError("emulator start failed after software rendering (llvmpipe) retry: " + str(exc)) from exc
+                raise
+            if verdict == "ready":
+                return
+            retried_llvmpipe = True
+        raise ObservationError("emulator start failed: software rendering (llvmpipe)")
+
+    @staticmethod
+    def _start_log(spec):
+        return Path.home()/".device-library-runtime"/f"emulator-start-{spec['avd_name']}.log"
+
+    def _start_watched(self, args, avd_name, log, timeout=900, poll=2.0):
+        """Spawn the emulator in its own process group, bounded, watching its log.
+
+        qemu output must go to a log file, not a pipe: a full PIPE buffer blocks
+        qemu's writes and the emulator never comes online. Returns "ready" once
+        the boot completes, "llvmpipe" when the log shows CPU software
+        rendering; every other exit kills the whole process group so no orphan
+        qemu keeps occupying the host process inventory.
+        """
+        try:
+            offset = Path(log).stat().st_size
+        except OSError:
+            offset = 0
+        try:
+            Path(log).parent.mkdir(parents=True, exist_ok=True)
+            sink = open(log, "ab")
+        except OSError as exc:
+            raise ObservationError("command result unknown: "+Path(args[0]).name) from exc
+        try:
+            try:
+                p = subprocess.Popen(args, stdout=sink, stderr=subprocess.STDOUT, start_new_session=True)
+            except OSError as exc:
+                raise ObservationError("command result unknown: "+Path(args[0]).name) from exc
+            deadline = time.monotonic() + timeout
+            try:
+                while True:
+                    if p.poll() is not None:
+                        raise ObservationError("command failed: " + Path(args[0]).name)
+                    if self._log_selects_llvmpipe(log, offset):
+                        verdict = "llvmpipe"
+                        break
+                    if self._emulator_ready(avd_name):
+                        verdict = "ready"
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        if self._log_selects_llvmpipe(log, offset):
+                            verdict = "llvmpipe"
+                            break
+                        raise ObservationError("command result unknown: "+Path(args[0]).name)
+                    time.sleep(min(poll, remaining))
+            except BaseException:
+                self._reap(p)
+                raise
+            if verdict != "ready":
+                self._reap(p)
+            return verdict
+        finally:
+            sink.close()
+
+    @staticmethod
+    def _reap(p):
+        # Same discipline as _run's timeout: kill the whole process group, or an
+        # orphaned qemu grandchild keeps occupying the host process inventory.
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            p.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+
+    @staticmethod
+    def _log_selects_llvmpipe(log, offset):
+        try:
+            with open(log, "rb") as stream:
+                stream.seek(offset)
+                return b"Selecting Vulkan device: llvmpipe" in stream.read()
+        except OSError:
+            return False
+
+    def _emulator_ready(self, avd_name):
+        """Boot evidence for our own start only; unreadable adb states mean not yet."""
+        try:
+            raw = self.runner([self.adb, "devices"])
+        except ObservationError:
+            return False
+        for line in raw.splitlines()[1:]:
+            parts = line.split()
+            if len(parts) < 2 or not parts[0].startswith("emulator-") or parts[1] != "device":
+                continue
+            try:
+                names = self.adb_target(parts[0], "emu", "avd", "name").splitlines()
+                if names and names[0].strip() == avd_name:
+                    return self.adb_target(parts[0], "shell", "getprop", "sys.boot_completed").strip() == "1"
+            except ObservationError:
+                continue
+        return False
 
     def stop(self, device, observation):
         self.runner([self.android, "emulator", "stop", observation["serial"]])
