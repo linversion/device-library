@@ -140,6 +140,9 @@ class Library:
         self.complete = False
         self.capacity_trusted = False
         self._isolated_devices = {}
+        # In-memory consecutive-pass counter for automatic unquarantine;
+        # a coordinator restart simply restarts the two-tick evidence count.
+        self._unquarantine_passes = {}
         self._tick_running = False
         self._tick_active = False
         self.last_observation = None
@@ -452,6 +455,8 @@ class Library:
                     if not capacity and d["kind"] == "emulator":
                         # Emulator identities rest on the global inventory; while
                         # capacity is unknown the last known state stays untouched.
+                        # An untrusted tick cannot count as unquarantine evidence.
+                        self._unquarantine_passes.pop(d["id"], None)
                         continue
                     obs = observation["devices"].get(d["id"])
                     if obs is None:
@@ -466,7 +471,29 @@ class Library:
                         self.db.execute("UPDATE leases SET state='revoked',reason='connection_changed' WHERE device=? AND state!='closed'", (d["id"],))
                         self.db.execute("UPDATE devices SET fence=fence+1 WHERE id=?", (d["id"],))
                         self.event("connection_changed", device=d["id"], lease=occupied[0])
-                    elif not occupied and state not in ("quarantined", "retired", "preparing", "returning"):
+                        self._unquarantine_passes.pop(d["id"], None)
+                    elif state == "quarantined":
+                        # Quarantine is a sticky safety state: automatic release
+                        # requires every evidence gate to pass on two consecutive
+                        # observation ticks. Any failed gate resets the count.
+                        pending = self.db.execute("SELECT 1 FROM operations WHERE device=? AND state IN ('prepared','running','unknown','waiting')", (d["id"],)).fetchone()
+                        # A foreign or uncertain claim means the running instance
+                        # was never proven ours; that quarantine stays manual.
+                        foreign = self.db.execute("SELECT 1 FROM claims WHERE device=? AND state!='live'", (d["id"],)).fetchone()
+                        if not occupied and not pending and not foreign and not changed and obs.get("online"):
+                            passes = self._unquarantine_passes.get(d["id"], 0) + 1
+                            if passes >= 2:
+                                self._unquarantine_passes.pop(d["id"], None)
+                                state = "available"
+                                self.event("auto_unquarantined", device=d["id"], payload={
+                                    "passes": passes, "serial": obs.get("serial"),
+                                    "transport": obs.get("transport"), "identity": obs.get("identity"),
+                                    "evidence": "no open lease, no pending operation, no foreign or uncertain claim, trusted observation, stable identity, device online"})
+                            else:
+                                self._unquarantine_passes[d["id"]] = passes
+                        else:
+                            self._unquarantine_passes.pop(d["id"], None)
+                    elif not occupied and state not in ("retired", "preparing", "returning"):
                         state = "available" if obs.get("online") or d["kind"] == "emulator" else "offline"
                     self.db.execute("UPDATE devices SET state=?,observation=?,observed=?,version=version+1 WHERE id=?", (state, json.dumps(obs), self.wall(), d["id"]))
                     if old != obs:
@@ -523,6 +550,7 @@ class Library:
 
     def _isolate_untrusted(self, d, reason):
         """Quarantine one device whose observation failed; never the whole pool."""
+        self._unquarantine_passes.pop(d["id"], None)
         if self._isolated_devices.get(d["id"]) == reason and d["state"] == "quarantined":
             return
         self._isolated_devices[d["id"]] = reason
