@@ -142,6 +142,10 @@ class AdapterLifecycleTests(unittest.TestCase):
         self.assertEqual(sum(args[:3] == ['android', 'emulator', 'stop'] for args in self.calls), 1)
 
     def test_expiry_residual_process_or_unknown_inventory_retains_capacity(self):
+        # A residual qemu process must retain capacity until exit is proven.
+        # Since the inventory-scope fix, a registered AVD's process without an
+        # adb transport is attributed to that one device (booting) instead of
+        # poisoning global capacity trust; the retention semantics are unchanged.
         request = self.borrow()
         self.delayed_stop = True
         self.expire()
@@ -152,11 +156,16 @@ class AdapterLifecycleTests(unittest.TestCase):
             return original(args)
         self.lib.adapter.runner = residual
         self.lib.tick()
-        self.assertFalse(self.lib.complete)
+        # The registered AVD's live process with a missing adb transport is
+        # attributed to this one device (booting/wedged): global capacity
+        # stays trusted, but the reclaim still cannot prove process exit, so
+        # occupancy and the claim are retained until the process really dies.
+        self.assertTrue(self.lib.complete)
+        self.assertTrue(self.lib.capacity_trusted)
         self.assertEqual(self.lib.lease(request['lease']['id'])['state'], 'expired')
         self.assertEqual(self.lib.count_claims(), 1)
         self.assertEqual(self.lib.device(self.device['id'])['state'], 'quarantined')
-        self.assertIn('inventories disagree', self.lib.devices()[0]['attention']['reclaim']['result']['reason'])
+        self.assertIn('process exit pending', self.lib.devices()[0]['attention']['reclaim']['result']['reason'])
         self.running = False
         self.lib.tick()
         self.assertEqual(self.lib.lease(request['lease']['id'])['state'], 'closed')

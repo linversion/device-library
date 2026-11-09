@@ -409,6 +409,24 @@ class Library:
             capacity = observation.get("capacity_trusted", observation.get("complete") is True)
             device_errors = observation.get("device_errors", {})
             with self.tx():
+                # Settle leases the reconciler itself revoked on observation
+                # evidence (connection change, untrusted observation): with no
+                # unresolved operation on the device, occupancy is closed
+                # mechanically, exactly as an operator reconcile would close
+                # it. Restart fencing and clock/operation-doubt revocations
+                # carry no such per-tick evidence and stay manual.
+                for l in self.db.execute("SELECT * FROM leases WHERE state='revoked' AND reason IN ('connection_changed','observation_untrusted')").fetchall():
+                    if self.db.execute("""SELECT 1 FROM operations WHERE state IN ('prepared','running','unknown','waiting')
+                            AND (device=? OR lease=?)""", (l["device"], l["id"])).fetchone():
+                        continue
+                    self.db.execute("UPDATE leases SET state='closed',reason='revoked_settled',closed_at=? WHERE id=?",
+                                    (self.wall(), l["id"]))
+                    if l["request"]:
+                        self.db.execute("UPDATE requests SET state='closed' WHERE id=? AND state NOT IN ('closed','cancelled','timed_out','expired')",
+                                        (l["request"],))
+                    self.event("revoked_lease_settled", device=l["device"], lease=l["id"], request=l["request"],
+                               payload={"previous_reason": l["reason"],
+                                        "evidence": "lease revoked on observation evidence; no pending operation on its device"})
                 seen = set()
                 for instance in (observation["instances"] if capacity else []):
                     key = instance["key"]
@@ -494,7 +512,10 @@ class Library:
                         else:
                             self._unquarantine_passes.pop(d["id"], None)
                     elif not occupied and state not in ("retired", "preparing", "returning"):
-                        state = "available" if obs.get("online") or d["kind"] == "emulator" else "offline"
+                        # A wedged emulator (process alive, transport gone)
+                        # is marked booting and stays unschedulable until adb
+                        # proves it again; every other device flows normally.
+                        state = "available" if obs.get("online") or (d["kind"] == "emulator" and not obs.get("booting")) else "offline"
                     self.db.execute("UPDATE devices SET state=?,observation=?,observed=?,version=version+1 WHERE id=?", (state, json.dumps(obs), self.wall(), d["id"]))
                     if old != obs:
                         self.db.execute("INSERT INTO bindings(device,observation,epoch,at) VALUES(?,?,?,?)", (d["id"], json.dumps(obs), self.epoch, self.wall()))
@@ -1049,7 +1070,9 @@ class Library:
             if d["observation"].get("online") is True:
                 self.external(self.adapter.stop, d, d["observation"])
                 self._reclaim_current(op)
-            elif d["observation"].get("online") is not False:
+            elif d["observation"].get("online") is not False or d["observation"].get("booting"):
+                # A live process without an adb transport is wedged, never
+                # proven stopped; reclaim waits for real process exit.
                 raise ObservationError("emulator offline state unproven")
             with self.tx():
                 self.db.execute("UPDATE operations SET state='waiting',result=? WHERE id=?", ('{"stop_requested":true}', op["id"]))
@@ -1062,7 +1085,7 @@ class Library:
     def _finish_reclaim(self, op):
         try:
             l, d = self._reclaim_current(op)
-            if not self.complete or d["observation"].get("online") is not False:
+            if not self.complete or d["observation"].get("online") is not False or d["observation"].get("booting"):
                 reason = self.last_observation_error or "emulator process exit pending"
                 with self.tx():
                     result = {"stop_requested": True, "reason": reason, "occupancy_retained": True}
@@ -1364,7 +1387,7 @@ class Library:
                         self.event("emulator_stop_requested", device=d["id"], lease=l["id"], operation=op["id"])
                 inventory = self.reconcile()
                 d = self._return_current(l, h, op)
-                if not inventory["complete"] or d["observation"].get("online"):
+                if not inventory["complete"] or d["observation"].get("online") or d["observation"].get("booting"):
                     with self.tx():
                         self.db.execute("UPDATE operations SET state='waiting' WHERE id=?", (op["id"],))
                     return {"state": "returning", "reason": "stop_confirmation_pending",
@@ -1372,6 +1395,8 @@ class Library:
             elif d["observation"].get("online"):
                 if not self.external(self.adapter.healthy, d, d["observation"]):
                     raise ObservationError("handoff health unknown")
+            elif d["observation"].get("booting"):
+                raise ObservationError("emulator offline state unproven")
             elif d["kind"] == "physical":
                 raise ObservationError("physical offline")
             self._return_current(l, h, op)

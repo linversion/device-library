@@ -87,7 +87,12 @@ class AndroidAdapter:
         Returns capacity_trusted plus per-device errors instead of raising for
         faults that can be attributed to one scope, so a single bad registration
         or an unknown manual emulator never hides healthy unrelated devices.
-        Raises only when the raw inventory itself cannot be parsed at all.
+        A registered AVD whose qemu process is alive but whose adb transport is
+        missing or offline is attributed to that one device (marked booting in
+        its observation); only unattributable mismatches - foreign processes,
+        transports without processes, duplicate instances - degrade global
+        capacity trust. Raises only when the raw inventory itself cannot be
+        parsed at all.
         """
         raw = self.runner([self.adb, "devices", "-l"])
         if not raw.startswith("List of devices attached"):
@@ -146,8 +151,22 @@ class AndroidAdapter:
                 process_avds.append(name)
                 process_details[name] = details
         visible = [e["avd"] for e in emulators]
-        if sorted(process_avds) != sorted(visible):
-            capacity_errors.append("process and transport inventories disagree")
+        # Attribute process/transport mismatches per AVD before any global
+        # verdict. A registered AVD whose qemu process lives but whose adb
+        # transport is missing or still offline is that one device booting or
+        # wedged; it proves nothing about pool capacity, so it never enters
+        # capacity_errors. Only unattributable mismatches stay global.
+        registered = {d["spec"]["avd_name"] for d in devices if d["kind"] == "emulator"}
+        booting = set()
+        for name in set(process_avds) | set(visible):
+            if process_avds.count(name) > 1 or visible.count(name) > 1:
+                capacity_errors.append("process and transport inventories disagree: duplicate emulator instance: " + name)
+            elif name not in process_avds:
+                capacity_errors.append("process and transport inventories disagree: online transport has no process: " + name)
+            elif name not in registered:
+                capacity_errors.append("process and transport inventories disagree: unregistered emulator process: " + name)
+            elif name not in visible:
+                booting.add(name)
         capacity_trusted = not capacity_errors
         result = {}
         device_errors = {}
@@ -182,6 +201,11 @@ class AndroidAdapter:
                     if len(hits) > 1:
                         raise ObservationError("duplicate writable AVD instances")
                     entry = dict(hits[0]) if hits else {"online": False}
+                    if not hits and spec["avd_name"] in booting:
+                        # qemu is alive but adb has no online transport: this
+                        # one device is booting or wedged. The marker is scoped
+                        # to its own observation; the pool keeps flowing.
+                        entry["booting"] = True
                     entry["identity"] = spec["avd_identity"]
             except (ObservationError, OSError, ValueError) as exc:
                 # Storage/identity faults attributable to one registration
