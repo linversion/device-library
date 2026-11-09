@@ -73,6 +73,10 @@ reason `borrower_process_unknown`. Pre-upgrade records without an owner advertis
   within the same 900-second bound; a selection aborts the boot and is retried once, then fails naming software
   rendering, and every non-ready exit kills the process group so no orphan qemu survives. Ready means the matching AVD's
   adb transport reports `sys.boot_completed=1`.
+- Pixel 7 preparation first reads `dumpsys lock_settings`: a reported `CredentialType` other than `NONE` (or a nonzero
+  `Quality` on older formats) conflicts with the no-credential-wake policy and fails preparation immediately with a
+  remedy instead of wake retries. Unreadable or unrecognized output reports nothing, leaving the bounded unlock
+  verification as the only net.
 - Pixel 7 wake recovery uses WAKEUP and dismiss-keyguard, then reobserves keyguard policy (at most two seconds and 21 reads,
   100 ms apart) until explicit unlock evidence appears. Verification requires explicit `isStatusBarKeyguard`, `mShowingLockscreen`,
   `mKeyguardShowing` or `isKeyguardShowing=false` evidence without contradictory true/secure fields; on Android 15, absent those

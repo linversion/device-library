@@ -417,12 +417,35 @@ class AndroidAdapter:
         if not observation.get("online"):
             return {"healthy": False, "recoveries": []}
         if device["kind"] == "physical" and device["spec"].get("model") == "Pixel 7" and device["spec"].get("lock_policy") == "no-credential-wake":
+            if self._credential_reported(observation["serial"]):
+                raise ObservationError("lockscreen credential present, conflicting with no-credential-wake policy: remove the lockscreen credential or change the registered lock policy")
             actions.append({"kind": "wake", **self.recover(device, observation, "wake")})
         if device["kind"] == "emulator":
             nodes = self.layout(observation["serial"])
             if any(n.get("resourceId") == "android:id/aerr_close" for n in nodes):
                 actions.append({"kind": "close-system-anr", **self.recover(device, observation, "close-system-anr")})
         return {"healthy": self.healthy(device, observation), "recoveries": actions}
+
+    def _credential_reported(self, serial):
+        """Positive lockscreen-credential evidence only.
+
+        A no-credential-wake registration cannot be woken past a PIN, pattern or
+        password, so a reported credential fails preparation before any wake
+        retry. Unreadable or unrecognized lock-settings output reports nothing:
+        the bounded unlock verification then remains the only net, exactly as
+        before this precheck existed.
+        """
+        try:
+            dump = self.adb_target(serial, "shell", "dumpsys", "lock_settings")
+        except ObservationError:
+            return False
+        types = re.findall(r"\bCredentialType:\s*(\w+)", dump)
+        if types:
+            return any(t != "NONE" for t in types)
+        qualities = re.findall(r"\bQuality:\s*(\d+)", dump)
+        if qualities:
+            return any(int(q) != 0 for q in qualities)
+        return False
 
     @staticmethod
     def _policy_unlocked(policy):
