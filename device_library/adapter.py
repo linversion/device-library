@@ -255,10 +255,12 @@ class AndroidAdapter:
         # forward -gpu. The default is the verified SwiftShader CPU renderer:
         # `-gpu auto` silently selects llvmpipe and wedges during boot, while
         # `-gpu host` starts but is substantially less responsive on this machine.
-        command = ["/usr/bin/env", "ANDROID_AVD_HOME="+str(Path(spec["avd_path"]).resolve().parent),
+        emulator = str(Path(spec["sdk_root"]).resolve()/"emulator"/"emulator")
+        command = ["/usr/bin/env",
+                   "ANDROID_AVD_HOME="+str(Path(spec["avd_path"]).resolve().parent),
                    "ANDROID_HOME="+str(Path(spec["sdk_root"]).resolve()),
                    "ANDROID_SDK_ROOT="+str(Path(spec["sdk_root"]).resolve()),
-                   str(Path(spec["sdk_root"]).resolve()/"emulator"/"emulator"),
+                   emulator,
                    "-avd", spec["avd_name"], "-gpu", gpu, "-snapshot", "default", "-no-snapshot-save", "false"]
         if self.runner != self._run:
             return self.runner(command)
