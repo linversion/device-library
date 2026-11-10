@@ -248,13 +248,13 @@ class AndroidAdapter:
     def start(self, device):
         spec = device["spec"]
         self.validate_registration("emulator", spec)
-        gpu = spec.get("gpu", "host")
+        gpu = spec.get("gpu", "swiftshader_indirect")
         if not isinstance(gpu, str) or not gpu.strip() or gpu.startswith("-"):
             raise ObservationError("invalid gpu mode")
-        # The SDK emulator binary is launched directly because the Android CLI
-        # wrapper cannot forward -gpu: with the default `-gpu auto`, qemu here
-        # silently selects llvmpipe (CPU software rendering) and never boots in
-        # time, while `-gpu host` selects the hardware renderer.
+        # Launch the SDK emulator directly because the Android CLI wrapper cannot
+        # forward -gpu. The default is the verified SwiftShader CPU renderer:
+        # `-gpu auto` silently selects llvmpipe and wedges during boot, while
+        # `-gpu host` starts but is substantially less responsive on this machine.
         command = ["/usr/bin/env", "ANDROID_AVD_HOME="+str(Path(spec["avd_path"]).resolve().parent),
                    "ANDROID_HOME="+str(Path(spec["sdk_root"]).resolve()),
                    "ANDROID_SDK_ROOT="+str(Path(spec["sdk_root"]).resolve()),

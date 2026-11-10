@@ -68,8 +68,9 @@ reason `borrower_process_unknown`. Pre-upgrade records without an owner advertis
   writing output when continuous layout events prevent idle. After a missing output, layout is reobserved at most twice, one
   second apart, using fresh output paths; unreadable or invalid output fails immediately, and three missing outputs fail preparation.
 - Emulator starts spawn the SDK `emulator` binary in its own process group with an explicit GPU mode (registered `gpu`,
-  default `host`) because the Android CLI start wrapper cannot forward `-gpu`, and with `-gpu auto` qemu silently picks
-  llvmpipe software rendering and never boots in time. The start log is watched for `Selecting Vulkan device: llvmpipe`
+  default `swiftshader_indirect`) because the Android CLI start wrapper cannot forward `-gpu`. With `-gpu auto`,
+  qemu silently picks llvmpipe and never boots in time; `-gpu host` starts but is substantially less responsive here.
+  The start log is watched for `Selecting Vulkan device: llvmpipe`
   within the same 900-second bound; a selection aborts the boot and is retried once, then fails naming software
   rendering, and every non-ready exit kills the process group so no orphan qemu survives. Ready means the matching AVD's
   adb transport reports `sys.boot_completed=1`.

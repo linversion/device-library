@@ -3,7 +3,7 @@
 Cold starts that silently degrade to llvmpipe (CPU software rendering, log line
 `Selecting Vulkan device: llvmpipe`) wedge for minutes and only surface as a
 blanket timeout; the start now launches the SDK emulator with an explicit GPU
-mode (default host), watches the start log, and retries a degraded boot once
+mode (default swiftshader_indirect), watches the start log, and retries a degraded boot once
 before failing with a named reason. A physical device registered with the
 no-credential-wake policy cannot be woken past a PIN/pattern/password, so
 preparation checks locksettings evidence first and refuses with a pointed
@@ -89,7 +89,7 @@ class EmulatorGpuStartTests(unittest.TestCase):
         self.assertEqual(watch.call_count, 2)
         for call in watch.call_args_list:
             command = call.args[1]
-            self.assertEqual(command[-2:], ['-gpu', 'host'])
+            self.assertEqual(command[-2:], ['-gpu', 'swiftshader_indirect'])
             self.assertTrue(command[-5].endswith('/sdk/emulator/emulator'))
 
     def test_start_software_rendering_twice_fails_with_named_reason(self):

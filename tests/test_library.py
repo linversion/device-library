@@ -986,7 +986,7 @@ class AdapterTests(unittest.TestCase):
             a.start({'spec':{'avd_name':'Test','avd_path':str(avd),'avd_identity':avd_identity(avd),'sdk_root':'/fixture/sdk'}})
             # The SDK emulator binary is launched directly with an explicit GPU
             # mode: the Android CLI start wrapper cannot forward -gpu.
-            self.assertEqual(calls[0],['/usr/bin/env','ANDROID_AVD_HOME='+str(avd.parent),'ANDROID_HOME=/fixture/sdk','ANDROID_SDK_ROOT=/fixture/sdk','/fixture/sdk/emulator/emulator','-avd','Test','-gpu','host'])
+            self.assertEqual(calls[0],['/usr/bin/env','ANDROID_AVD_HOME='+str(avd.parent),'ANDROID_HOME=/fixture/sdk','ANDROID_SDK_ROOT=/fixture/sdk','/fixture/sdk/emulator/emulator','-avd','Test','-gpu','swiftshader_indirect'])
 
     def test_inventory_process_transport_mismatch_is_unknown(self):
         def runner(args):

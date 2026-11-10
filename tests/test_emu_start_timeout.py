@@ -39,7 +39,7 @@ class EmulatorStartTimeoutTests(unittest.TestCase):
         timeout = watch.call_args.kwargs['timeout']
         self.assertGreater(timeout, 90)
         self.assertEqual(avd_name, 'Test')
-        self.assertEqual(command[-4:], ['-avd', 'Test', '-gpu', 'host'])
+        self.assertEqual(command[-4:], ['-avd', 'Test', '-gpu', 'swiftshader_indirect'])
         self.assertTrue(command[-5].endswith('/sdk/emulator/emulator'))
         # qemu output must not be piped: start redirects it to a log file.
         self.assertEqual(log.name, 'emulator-start-Test.log')

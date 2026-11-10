@@ -69,8 +69,8 @@ device-library --credential-file ~/.device-library-runtime/operator.credential \
 
 Duplicate AVD names across SDK/AVD roots are unsupported and block discovery.
 Starts launch the registered SDK's `emulator` binary directly with explicit ANDROID_AVD_HOME, ANDROID_HOME and
-ANDROID_SDK_ROOT, plus `-gpu host` by default; register an optional `"gpu": "<mode>"` spec field (for example
-`auto` or `swiftshader_indirect`) to override the mode per device.
+ANDROID_SDK_ROOT, plus `-gpu swiftshader_indirect` by default; register an optional `"gpu": "<mode>"` spec field (for example
+`auto` or `host`) to override the mode per device.
 A cold start whose log reports `Selecting Vulkan device: llvmpipe` (CPU software rendering) is aborted and retried
 once; a second selection fails the borrow with a software-rendering reason instead of a blanket timeout.
 Inventory must match adb transports with host emulator processes.
