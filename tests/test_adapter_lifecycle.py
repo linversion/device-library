@@ -46,6 +46,8 @@ class AdapterLifecycleTests(unittest.TestCase):
             if not self.delayed_stop:
                 self.running = False
             return 'Emulator stopped\n'
+        if args == ['adb', '-s', 'emulator-5554', 'emu', 'avd', 'snapshot', 'save', 'default']:
+            return 'OK\n'
         if args == ['adb', 'devices', '-l']:
             return 'List of devices attached\n' + (
                 'emulator-5554 device transport_id:1\n' if self.running else '')
