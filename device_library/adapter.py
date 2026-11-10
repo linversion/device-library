@@ -259,7 +259,7 @@ class AndroidAdapter:
                    "ANDROID_HOME="+str(Path(spec["sdk_root"]).resolve()),
                    "ANDROID_SDK_ROOT="+str(Path(spec["sdk_root"]).resolve()),
                    str(Path(spec["sdk_root"]).resolve()/"emulator"/"emulator"),
-                   "-avd", spec["avd_name"], "-gpu", gpu]
+                   "-avd", spec["avd_name"], "-gpu", gpu, "-snapshot", "default", "-no-snapshot-save", "false"]
         if self.runner != self._run:
             return self.runner(command)
         log = self._start_log(spec)
@@ -374,7 +374,13 @@ class AndroidAdapter:
         return False
 
     def stop(self, device, observation):
-        self.runner([self.android, "emulator", "stop", observation["serial"]])
+        # Persist the default snapshot before exit so the next start can load it.
+        serial = observation["serial"]
+        try:
+            self.adb_target(serial, "emu", "avd", "snapshot", "save", "default")
+        except ObservationError:
+            pass
+        self.runner([self.android, "emulator", "stop", serial])
 
     def healthy(self, device, observation):
         if not observation.get("online"):
