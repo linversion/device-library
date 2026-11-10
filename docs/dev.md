@@ -67,12 +67,14 @@ reason `borrower_process_unknown`. Pre-upgrade records without an owner advertis
   `--no-idle` requests the current full tree without requiring a quiet UI; Android CLI 1.0.16261425 can exit successfully without
   writing output when continuous layout events prevent idle. After a missing output, layout is reobserved at most twice, one
   second apart, using fresh output paths; unreadable or invalid output fails immediately, and three missing outputs fail preparation.
-- Emulator starts use `android emulator start <avd>` in its own process group. Direct emulator flags for GPU and
-  snapshots caused the verified-good native launch path to regress, so the AVD's own configuration is preserved.
-  The start log is watched for `Selecting Vulkan device: llvmpipe`
-  within the same 900-second bound; a selection aborts the boot and is retried once, then fails naming software
-  rendering, and every non-ready exit kills the process group so no orphan qemu survives. Ready means the matching AVD's
-  adb transport reports `sys.boot_completed=1`.
+- Emulator lifecycle is delegated to Android CLI: `android emulator start <avd>` blocks until the CLI reports
+  the emulator fully ready, and `android emulator stop <serial>` completes shutdown. Starts inherit explicit
+  `ANDROID_AVD_HOME`, `ANDROID_HOME` and `ANDROID_SDK_ROOT` for the registered storage and SDK.
+  The start command has a 900-second timeout and uses the ordinary command runner's process-group cleanup on
+  timeout. Startup output is discarded so inherited emulator streams cannot keep a capture pipe open after CLI exit.
+  Device-library does not monitor startup logs, poll boot readiness, retry rendering failures, or issue
+  snapshot-save commands. GPU and snapshot behavior belong to Android CLI and the AVD configuration.
+  Normal inventory, identity and preparation checks still run after the command returns.
 - Pixel 7 preparation first reads `dumpsys lock_settings`: a reported `CredentialType` other than `NONE` (or a nonzero
   `Quality` on older formats) conflicts with the no-credential-wake policy and fails preparation immediately with a
   remedy instead of wake retries. Unreadable or unrecognized output reports nothing, leaving the bounded unlock

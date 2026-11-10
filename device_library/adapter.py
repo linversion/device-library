@@ -29,49 +29,36 @@ class AndroidAdapter:
         self.runner = runner or self._run
 
     @staticmethod
-    def _run(args, timeout=90, log=None):
+    def _run(args, timeout=90, capture_output=True):
         # Commands run in their own process group so a timeout can kill the
-        # whole group: an orphaned grandchild (e.g. qemu) would keep occupying
-        # the host process inventory and make pool capacity untrustworthy.
-        sink = None
-        if log is not None:
-            # A long-running start must not drain through a pipe: qemu's
-            # output fills the PIPE buffer and the emulator wedges on a
-            # blocked write, so append stdout and stderr to a log file.
-            try:
-                Path(log).parent.mkdir(parents=True, exist_ok=True)
-                sink = open(log, "ab")
-            except OSError as exc:
-                raise ObservationError("command result unknown: "+Path(args[0]).name) from exc
-            stdout, stderr, text = sink, subprocess.STDOUT, False
-        else:
-            stdout, stderr, text = subprocess.PIPE, subprocess.PIPE, True
+        # whole group rather than leave children occupying host capacity.
         try:
+            output = subprocess.PIPE if capture_output else subprocess.DEVNULL
+            p = subprocess.Popen(args, stdout=output, stderr=output,
+                                 text=True, start_new_session=True)
+        except OSError as exc:
+            raise ObservationError("command result unknown: "+Path(args[0]).name) from exc
+        try:
+            out, _ = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
             try:
-                p = subprocess.Popen(args, stdout=stdout, stderr=stderr,
-                                     text=text, start_new_session=True)
-            except OSError as exc:
-                raise ObservationError("command result unknown: "+Path(args[0]).name) from exc
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
             try:
-                out, _ = p.communicate(timeout=timeout)
-            except subprocess.TimeoutExpired as exc:
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except OSError:
-                    pass
-                try:
-                    p.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    pass
-                raise ObservationError("command result unknown: "+Path(args[0]).name) from exc
-            except (subprocess.SubprocessError, OSError) as exc:
-                raise ObservationError("command result unknown: "+Path(args[0]).name) from exc
-            if p.returncode:
-                raise ObservationError("command failed: " + Path(args[0]).name)
-            return out
+                p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+            raise ObservationError("command result unknown: "+Path(args[0]).name) from exc
+        except (subprocess.SubprocessError, OSError) as exc:
+            raise ObservationError("command result unknown: "+Path(args[0]).name) from exc
         finally:
-            if sink is not None:
-                sink.close()
+            for stream in (p.stdout, p.stderr):
+                if stream is not None:
+                    stream.close()
+        if p.returncode:
+            raise ObservationError("command failed: " + Path(args[0]).name)
+        return out
 
     def adb_target(self, serial, *args, timeout=90):
         if not serial or serial.startswith("-"):
@@ -248,139 +235,22 @@ class AndroidAdapter:
     def start(self, device):
         spec = device["spec"]
         self.validate_registration("emulator", spec)
-        gpu = spec.get("gpu", "swiftshader_indirect")
-        if not isinstance(gpu, str) or not gpu.strip() or gpu.startswith("-"):
-            raise ObservationError("invalid gpu mode")
-        # Launch the SDK emulator directly because the Android CLI wrapper cannot
-        # forward -gpu. The default is the verified SwiftShader CPU renderer:
-        # `-gpu auto` silently selects llvmpipe and wedges during boot, while
-        # `-gpu host` starts but is substantially less responsive on this machine.
         command = ["/usr/bin/env",
                    "ANDROID_AVD_HOME="+str(Path(spec["avd_path"]).resolve().parent),
                    "ANDROID_HOME="+str(Path(spec["sdk_root"]).resolve()),
                    "ANDROID_SDK_ROOT="+str(Path(spec["sdk_root"]).resolve()),
                    self.android, "emulator", "start", spec["avd_name"]]
-        if self.runner != self._run:
-            return self.runner(command)
-        log = self._start_log(spec)
-        # A boot that still selects llvmpipe wedges for minutes, so it is cut
-        # short and retried once; a second llvmpipe selection (or a failing
-        # retry) names software rendering instead of a blanket timeout.
-        retried_llvmpipe = False
-        for _ in range(2):
-            try:
-                verdict = self._start_watched(command, spec["avd_name"], log, timeout=900)
-            except ObservationError as exc:
-                if retried_llvmpipe:
-                    raise ObservationError("emulator start failed after software rendering (llvmpipe) retry: " + str(exc)) from exc
-                raise
-            if verdict == "ready":
-                return
-            retried_llvmpipe = True
-        raise ObservationError("emulator start failed: software rendering (llvmpipe)")
-
-    @staticmethod
-    def _start_log(spec):
-        return Path.home()/".device-library-runtime"/f"emulator-start-{spec['avd_name']}.log"
-
-    def _start_watched(self, args, avd_name, log, timeout=900, poll=2.0):
-        """Spawn the emulator in its own process group, bounded, watching its log.
-
-        qemu output must go to a log file, not a pipe: a full PIPE buffer blocks
-        qemu's writes and the emulator never comes online. Returns "ready" once
-        the boot completes, "llvmpipe" when the log shows CPU software
-        rendering; every other exit kills the whole process group so no orphan
-        qemu keeps occupying the host process inventory.
-        """
-        try:
-            offset = Path(log).stat().st_size
-        except OSError:
-            offset = 0
-        try:
-            Path(log).parent.mkdir(parents=True, exist_ok=True)
-            sink = open(log, "ab")
-        except OSError as exc:
-            raise ObservationError("command result unknown: "+Path(args[0]).name) from exc
-        try:
-            try:
-                p = subprocess.Popen(args, stdout=sink, stderr=subprocess.STDOUT, start_new_session=True)
-            except OSError as exc:
-                raise ObservationError("command result unknown: "+Path(args[0]).name) from exc
-            deadline = time.monotonic() + timeout
-            try:
-                while True:
-                    if p.poll() is not None:
-                        raise ObservationError("command failed: " + Path(args[0]).name)
-                    if self._log_selects_llvmpipe(log, offset):
-                        verdict = "llvmpipe"
-                        break
-                    if self._emulator_ready(avd_name):
-                        verdict = "ready"
-                        break
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        if self._log_selects_llvmpipe(log, offset):
-                            verdict = "llvmpipe"
-                            break
-                        raise ObservationError("command result unknown: "+Path(args[0]).name)
-                    time.sleep(min(poll, remaining))
-            except BaseException:
-                self._reap(p)
-                raise
-            if verdict != "ready":
-                self._reap(p)
-            return verdict
-        finally:
-            sink.close()
-
-    @staticmethod
-    def _reap(p):
-        # Same discipline as _run's timeout: kill the whole process group, or an
-        # orphaned qemu grandchild keeps occupying the host process inventory.
-        try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        try:
-            p.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            pass
-
-    @staticmethod
-    def _log_selects_llvmpipe(log, offset):
-        try:
-            with open(log, "rb") as stream:
-                stream.seek(offset)
-                return b"Selecting Vulkan device: llvmpipe" in stream.read()
-        except OSError:
-            return False
-
-    def _emulator_ready(self, avd_name):
-        """Boot evidence for our own start only; unreadable adb states mean not yet."""
-        try:
-            raw = self.runner([self.adb, "devices"])
-        except ObservationError:
-            return False
-        for line in raw.splitlines()[1:]:
-            parts = line.split()
-            if len(parts) < 2 or not parts[0].startswith("emulator-") or parts[1] != "device":
-                continue
-            try:
-                names = self.adb_target(parts[0], "emu", "avd", "name").splitlines()
-                if names and names[0].strip() == avd_name:
-                    return self.adb_target(parts[0], "shell", "getprop", "sys.boot_completed").strip() == "1"
-            except ObservationError:
-                continue
-        return False
+        # Android CLI blocks until ready; cold boots need more than the default
+        # command timeout. Do not poll readiness or retry the launch here.
+        if self.runner == self._run:
+            # Discard output so inherited emulator descriptors cannot keep a
+            # capture pipe open after the CLI itself has finished.
+            self._run(command, timeout=900, capture_output=False)
+        else:
+            self.runner(command)
 
     def stop(self, device, observation):
-        # Persist the default snapshot before exit so the next start can load it.
-        serial = observation["serial"]
-        try:
-            self.adb_target(serial, "emu", "avd", "snapshot", "save", "default")
-        except ObservationError:
-            pass
-        self.runner([self.android, "emulator", "stop", serial])
+        self.runner([self.android, "emulator", "stop", observation["serial"]])
 
     def healthy(self, device, observation):
         if not observation.get("online"):

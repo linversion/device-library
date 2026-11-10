@@ -871,6 +871,7 @@ class AdapterTests(unittest.TestCase):
         class FakePopen:
             def __init__(self,args,**kwargs):
                 self.args=args;self.returncode=0
+                self.stdout=self.stderr=None
             def communicate(self,timeout=None):
                 calls.append((self.args,timeout))
                 out='inputRestricted=false dreaming=false' if 'policy' in self.args else '1'
@@ -984,8 +985,7 @@ class AdapterTests(unittest.TestCase):
             (avd/'config.ini').write_text('AvdId=Test\n')
             (avd.parent/'Test.ini').write_text(f'path={avd}\n')
             a.start({'spec':{'avd_name':'Test','avd_path':str(avd),'avd_identity':avd_identity(avd),'sdk_root':'/fixture/sdk'}})
-            # The SDK emulator binary is launched directly with an explicit GPU
-            # mode: the Android CLI start wrapper cannot forward -gpu.
+            # Android CLI owns launch settings; registration binds its roots.
             self.assertEqual(calls[0],['/usr/bin/env','ANDROID_AVD_HOME='+str(avd.parent),'ANDROID_HOME=/fixture/sdk','ANDROID_SDK_ROOT=/fixture/sdk','android','emulator','start','Test'])
 
     def test_inventory_process_transport_mismatch_is_unknown(self):

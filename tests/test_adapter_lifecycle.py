@@ -84,14 +84,22 @@ class AdapterLifecycleTests(unittest.TestCase):
         self.assertEqual(lease['state'], 'active')
         self.assertEqual(request['selector']['serial'], 'emulator-5554')
         self.assertEqual(self.lib.count_claims(), 1)
-        for command in ('-gpu', 'layout', 'sys.boot_completed', 'dumpsys'):
+        for command in ('layout', 'sys.boot_completed', 'dumpsys'):
             self.assertTrue(any(command in args for args in self.calls), command)
+        starts = [args for args in self.calls if args[0] == '/usr/bin/env']
+        self.assertEqual(starts, [[
+            '/usr/bin/env', 'ANDROID_AVD_HOME=' + str(self.root),
+            'ANDROID_HOME=/sdk', 'ANDROID_SDK_ROOT=/sdk',
+            'android', 'emulator', 'start', self.launch_name]])
         self.assertEqual(self.lib.renew(lease['id'], self.token)['state'], 'active')
         handoff = self.lib.return_lease(lease['id'], self.token, 'done')
         self.assertEqual(self.lib.acknowledge(handoff['id'], self.token, 'stopped')['state'], 'closed')
         self.assertEqual(self.lib.device(self.device['id'])['state'], 'available')
         self.assertEqual(self.lib.count_claims(), 0)
         self.assertFalse(self.running)
+        self.assertFalse(any('snapshot' in args for args in self.calls))
+        self.assertEqual(sum(args == ['android', 'emulator', 'stop', 'emulator-5554']
+                             for args in self.calls), 1)
 
     def test_owner_exit_waits_for_shutdown_and_unknown_inventory(self):
         r=self.lib.borrow('worker','session','owner',{'kind':'emulator'},self.token,owner_pid=os.getpid())

@@ -69,10 +69,11 @@ device-library --credential-file ~/.device-library-runtime/operator.credential \
 
 Duplicate AVD names across SDK/AVD roots are unsupported and block discovery.
 Starts use `android emulator start <avd>` with explicit ANDROID_AVD_HOME, ANDROID_HOME and ANDROID_SDK_ROOT,
-matching the verified native Android CLI launch. The AVD's own GPU and snapshot configuration is preserved.
-Starts explicitly load and retain the AVD `default` snapshot, and stop requests a snapshot save before shutdown.
-A cold start whose log reports `Selecting Vulkan device: llvmpipe` (CPU software rendering) is aborted and retried
-once; a second selection fails the borrow with a software-rendering reason instead of a blanket timeout.
+and block until Android CLI reports the emulator fully ready (900-second command timeout).
+Shutdown uses only `android emulator stop <serial>` and waits for Android CLI to finish.
+Device-library does not monitor startup logs, retry llvmpipe boots, or save snapshots itself;
+GPU and snapshot behavior follow Android CLI and the AVD configuration. Existing registration `gpu` metadata
+is retained for compatibility but is not passed to the CLI.
 Inventory must match adb transports with host emulator processes.
 A registered running AVD additionally needs executable SDK path and inherited AVD-root evidence from `ps eww`.
 Unknown process/layout formats block starts rather than assuming spare capacity.

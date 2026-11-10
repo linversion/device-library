@@ -6,9 +6,11 @@ out start must also kill the whole process group: an orphaned qemu keeps
 occupying the host process inventory and makes pool capacity untrustworthy.
 """
 import os
+import subprocess
 import time
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -30,65 +32,109 @@ class EmulatorStartTimeoutTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def test_start_passes_extended_timeout_and_log_file_to_watched_spawn(self):
-        with patch.object(AndroidAdapter, '_start_watched', autospec=True,
-                          return_value='ready') as watch:
-            AndroidAdapter().start(self.device)
-        self.assertEqual(watch.call_count, 1)
-        command, avd_name, log = watch.call_args.args[1:4]
-        timeout = watch.call_args.kwargs['timeout']
-        self.assertGreater(timeout, 90)
-        self.assertEqual(avd_name, 'Test')
-        self.assertEqual(command[-4:], ['android', 'emulator', 'start', 'Test'])
-        # qemu output must not be piped: start redirects it to a log file.
-        self.assertEqual(log.name, 'emulator-start-Test.log')
-        self.assertEqual(log.parent.name, '.device-library-runtime')
-
-    def test_run_with_log_redirects_output_to_file_not_pipe(self):
-        log = self.root / 'out.log'
-        AndroidAdapter._run(['sh', '-c', 'echo to-stdout; echo to-stderr >&2'], log=log)
-        content = log.read_text()
-        self.assertIn('to-stdout', content)
-        self.assertIn('to-stderr', content)
-        # Append mode: a second run adds to the same file rather than truncating.
-        AndroidAdapter._run(['sh', '-c', 'echo second'], log=log)
-        self.assertIn('to-stdout', log.read_text())
-        self.assertIn('second', log.read_text())
-
-    def test_run_with_log_uses_file_stream_and_keeps_process_group(self):
+    def test_start_waits_for_android_cli_with_extended_timeout(self):
+        # Patching the process boundary exercises the production path too.
         captured = {}
         class FakePopen:
             def __init__(self, args, **kwargs):
+                captured['args'] = args
                 captured.update(kwargs)
                 self.returncode = 0
+                self.stdout = self.stderr = None
             def communicate(self, timeout=None):
                 captured['timeout'] = timeout
-                return (None, None)
-        log = self.root / 'fake.log'
+                return ('Emulator ready', '')
         with patch('device_library.adapter.subprocess.Popen', FakePopen):
-            AndroidAdapter._run(['true'], timeout=5, log=log)
-        import subprocess
-        self.assertNotEqual(captured.get('stdout'), subprocess.PIPE)
-        self.assertEqual(captured.get('stderr'), subprocess.STDOUT)
-        self.assertTrue(hasattr(captured.get('stdout'), 'write'))
-        self.assertTrue(captured.get('start_new_session'))
+            AndroidAdapter().start(self.device)
+        self.assertEqual(captured['timeout'], 900)
+        self.assertEqual(captured['stdout'], subprocess.DEVNULL)
+        self.assertEqual(captured['stderr'], subprocess.DEVNULL)
+        self.assertEqual(captured['args'], [
+            '/usr/bin/env', 'ANDROID_AVD_HOME=' + str(self.root),
+            'ANDROID_HOME=/sdk', 'ANDROID_SDK_ROOT=/sdk',
+            'android', 'emulator', 'start', 'Test'])
 
-    def test_run_with_log_timeout_kills_whole_process_group(self):
-        pidfile = self.root / 'grandchild-log.pid'
-        log = self.root / 'timeout.log'
-        with self.assertRaises(ObservationError):
-            AndroidAdapter._run(
-                ['sh', '-c', f'sleep 30 & echo $! > "{pidfile}"; wait'],
-                timeout=0.5, log=log)
-        grandchild = int(pidfile.read_text())
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
+    def test_start_returns_only_after_cli_finishes(self):
+        entered, release, finished = (threading.Event() for _ in range(3))
+        errors = []
+        def communicate(timeout):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError('test did not release CLI')
+            return ('Emulator ready', '')
+        def start():
             try:
-                os.kill(grandchild, 0)
-            except ProcessLookupError:
-                return
-            time.sleep(0.1)
-        self.fail(f'grandchild process {grandchild} orphaned after timeout')
+                AndroidAdapter().start(self.device)
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                finished.set()
+        with patch('device_library.adapter.subprocess.Popen') as spawn:
+            spawn.return_value.returncode = 0
+            spawn.return_value.communicate.side_effect = communicate
+            worker = threading.Thread(target=start)
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertFalse(finished.is_set())
+            finally:
+                release.set()
+                worker.join(5)
+        self.assertTrue(finished.is_set())
+        self.assertEqual(errors, [])
+        self.assertEqual(spawn.call_count, 1)
+
+    def test_legacy_gpu_metadata_does_not_change_cli_launch(self):
+        calls = []
+        self.device['spec']['gpu'] = 'host'
+        AndroidAdapter(runner=calls.append).start(self.device)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][-4:], ['android', 'emulator', 'start', 'Test'])
+        self.assertFalse(any(arg.startswith('-gpu') for arg in calls[0]))
+
+    def test_start_cli_failure_is_not_retried(self):
+        for code in (1, 2):
+            with self.subTest(code=code):
+                with patch('device_library.adapter.subprocess.Popen') as spawn:
+                    spawn.return_value.returncode = code
+                    spawn.return_value.communicate.return_value = ('', 'start failed')
+                    with self.assertRaisesRegex(ObservationError, '^command failed: env$'):
+                        AndroidAdapter().start(self.device)
+                self.assertEqual(spawn.call_count, 1)
+
+    def test_start_timeout_is_unknown_and_not_retried(self):
+        with patch('device_library.adapter.subprocess.Popen') as spawn, \
+                patch('device_library.adapter.os.killpg') as kill:
+            spawn.return_value.pid = 123
+            spawn.return_value.communicate.side_effect = subprocess.TimeoutExpired('android', 900)
+            with self.assertRaisesRegex(ObservationError, '^command result unknown: env$'):
+                AndroidAdapter().start(self.device)
+        self.assertEqual(spawn.call_count, 1)
+        kill.assert_called_once()
+        spawn.return_value.wait.assert_called_once_with(timeout=10)
+
+    def test_cli_output_does_not_trigger_rendering_retry(self):
+        with patch('device_library.adapter.subprocess.Popen') as spawn:
+            spawn.return_value.returncode = 0
+            spawn.return_value.communicate.return_value = ('Selecting Vulkan device: llvmpipe', '')
+            AndroidAdapter().start(self.device)
+        self.assertEqual(spawn.call_count, 1)
+
+    def test_stop_only_calls_android_cli_with_explicit_serial(self):
+        calls = []
+        AndroidAdapter(android='/tools/android', runner=calls.append).stop(
+            self.device, {'serial': 'emulator-5554'})
+        self.assertEqual(calls, [['/tools/android', 'emulator', 'stop', 'emulator-5554']])
+
+    def test_stop_cli_failure_propagates_without_snapshot_or_retry(self):
+        with patch('device_library.adapter.subprocess.Popen') as spawn:
+            spawn.return_value.returncode = 1
+            spawn.return_value.communicate.return_value = ('', 'stop failed')
+            with self.assertRaisesRegex(ObservationError, '^command failed: android$'):
+                AndroidAdapter().stop(self.device, {'serial': 'emulator-5554'})
+        self.assertEqual(spawn.call_count, 1)
+        self.assertEqual(spawn.call_args.args[0],
+                         ['android', 'emulator', 'stop', 'emulator-5554'])
 
     def test_run_starts_subprocess_in_own_process_group(self):
         captured = {}
@@ -96,6 +142,7 @@ class EmulatorStartTimeoutTests(unittest.TestCase):
             def __init__(self, args, **kwargs):
                 captured.update(kwargs)
                 self.returncode = 0
+                self.stdout = self.stderr = None
             def communicate(self, timeout=None):
                 captured['timeout'] = timeout
                 return ('out', '')
