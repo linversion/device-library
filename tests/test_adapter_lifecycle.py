@@ -94,11 +94,63 @@ class AdapterLifecycleTests(unittest.TestCase):
         handoff = self.lib.return_lease(lease['id'], self.token, 'done')
         self.assertEqual(self.lib.acknowledge(handoff['id'], self.token, 'stopped')['state'], 'closed')
         self.assertEqual(self.lib.device(self.device['id'])['state'], 'available')
-        self.assertEqual(self.lib.count_claims(), 0)
+        self.assertEqual(self.lib.count_claims(), 1)
+        self.assertTrue(self.running)
+        self.assertFalse(any(args[:3] == ['android', 'emulator', 'stop'] for args in self.calls))
+
+    def test_retention_expiry_stops_and_releases_after_observed_exit(self):
+        request = self.borrow()
+        handoff = self.lib.return_lease(request['lease']['id'], self.token, 'done')
+        self.lib.acknowledge(handoff['id'], self.token, 'stopped')
+        now, wall = self.lib.clock(), self.lib.wall()
+        self.lib.clock = lambda: now + 1801
+        self.lib.wall = lambda: wall + 1801
+        self.lib.tick()
         self.assertFalse(self.running)
         self.assertFalse(any('snapshot' in args for args in self.calls))
+        self.assertEqual(self.lib.device(self.device['id'])['state'], 'available')
+        self.assertEqual(self.lib.count_claims(), 0)
         self.assertEqual(sum(args == ['android', 'emulator', 'stop', 'emulator-5554']
                              for args in self.calls), 1)
+
+    def test_retention_unknown_inventory_keeps_capacity_without_stopping(self):
+        request = self.borrow()
+        handoff = self.lib.return_lease(request['lease']['id'], self.token, 'done')
+        self.lib.acknowledge(handoff['id'], self.token, 'stopped')
+        original = self.lib.adapter.observe
+        self.lib.adapter.observe = lambda devices: (_ for _ in ()).throw(ObservationError('incomplete inventory'))
+        now, wall = self.lib.clock(), self.lib.wall()
+        self.lib.clock = lambda: now + 1801
+        self.lib.wall = lambda: wall + 1801
+        self.lib.tick()
+        self.assertEqual(self.lib.device(self.device['id'])['state'], 'available')
+        self.assertEqual(self.lib.count_claims(), 1)
+        self.assertFalse(any(args[:3] == ['android', 'emulator', 'stop'] for args in self.calls))
+        self.lib.adapter.observe = original
+        self.lib.tick()
+        self.assertFalse(self.running)
+        self.assertEqual(self.lib.count_claims(), 0)
+        self.assertEqual(sum(args[:3] == ['android', 'emulator', 'stop'] for args in self.calls), 1)
+
+    def test_retention_stop_pending_confirmation_never_replays_stop(self):
+        request = self.borrow()
+        handoff = self.lib.return_lease(request['lease']['id'], self.token, 'done')
+        self.lib.acknowledge(handoff['id'], self.token, 'stopped')
+        self.delayed_stop = True
+        now, wall = self.lib.clock(), self.lib.wall()
+        self.lib.clock = lambda: now + 1801
+        self.lib.wall = lambda: wall + 1801
+        self.lib.tick()
+        self.assertEqual(self.lib.device(self.device['id'])['state'], 'returning')
+        self.assertEqual(self.lib.count_claims(), 1)
+        self.lib.tick()
+        self.assertEqual(sum(args[:3] == ['android', 'emulator', 'stop'] for args in self.calls), 1)
+        self.assertEqual(self.lib.count_claims(), 1)
+        self.running = False
+        self.lib.tick()
+        self.assertEqual(self.lib.device(self.device['id'])['state'], 'available')
+        self.assertEqual(self.lib.count_claims(), 0)
+        self.assertEqual(sum(args[:3] == ['android', 'emulator', 'stop'] for args in self.calls), 1)
 
     def test_owner_exit_waits_for_shutdown_and_unknown_inventory(self):
         r=self.lib.borrow('worker','session','owner',{'kind':'emulator'},self.token,owner_pid=os.getpid())
@@ -227,11 +279,11 @@ class AdapterLifecycleTests(unittest.TestCase):
         self.assertEqual(self.lib.device(self.device['id'])['state'], 'quarantined')
         self.assertEqual(sum(args[:3] == ['android', 'emulator', 'stop'] for args in self.calls), 1)
 
-    def test_delayed_shutdown_finishes_after_observed_exit_without_second_stop(self):
+    def test_owner_exit_delayed_shutdown_finishes_after_observed_exit_without_second_stop(self):
         request = self.borrow()
         self.delayed_stop = True
         handoff = self.lib.return_lease(request['lease']['id'], self.token, 'done')
-        result = self.lib.acknowledge(handoff['id'], self.token, 'stopped')
+        result = self.lib.acknowledge(handoff['id'], self.token, 'stopped', source='borrower_process_exited')
         self.assertEqual(result['state'], 'returning')
         self.assertEqual(self.lib.count_claims(), 1)
         self.lib.tick()
@@ -250,19 +302,17 @@ class AdapterLifecycleTests(unittest.TestCase):
         self.assertEqual(self.lib.lease(request['lease']['id'])['reason'], 'request_cancelled')
         self.lib.acknowledge(handoff['id'], self.token, 'stopped')
         self.lib.tick()
-        self.assertEqual(self.lib.count_claims(), 1)
-        self.running = False
-        self.lib.tick()
         self.assertEqual(self.lib.lease(request['lease']['id'])['state'], 'closed')
         self.assertEqual(self.lib.device(self.device['id'])['state'], 'available')
-        self.assertEqual(self.lib.count_claims(), 0)
-        self.assertEqual(sum(args[:3] == ['android', 'emulator', 'stop'] for args in self.calls), 1)
+        self.assertEqual(self.lib.count_claims(), 1)
+        self.assertTrue(self.running)
+        self.assertEqual(sum(args[:3] == ['android', 'emulator', 'stop'] for args in self.calls), 0)
 
     def test_pending_stop_unknown_inventory_never_releases_then_recovers(self):
         request = self.borrow()
         self.delayed_stop = True
         handoff = self.lib.return_lease(request['lease']['id'], self.token, 'done')
-        self.lib.acknowledge(handoff['id'], self.token, 'stopped')
+        self.lib.acknowledge(handoff['id'], self.token, 'stopped', source='borrower_process_exited')
         original = self.lib.adapter.observe
         def unknown(devices):
             raise ObservationError('test process/transport disagreement')
@@ -281,7 +331,7 @@ class AdapterLifecycleTests(unittest.TestCase):
         request = self.borrow()
         self.delayed_stop = True
         handoff = self.lib.return_lease(request['lease']['id'], self.token, 'done')
-        self.lib.acknowledge(handoff['id'], self.token, 'stopped')
+        self.lib.acknowledge(handoff['id'], self.token, 'stopped', source='borrower_process_exited')
         adapter = self.lib.adapter
         self.lib.db.close()
         self.lib = Library(self.root / 'ledger', adapter)
@@ -348,9 +398,9 @@ class AdapterLifecycleTests(unittest.TestCase):
         self.assertEqual(self.lib.renew(lease['id'], self.token)['state'], 'active')
         handoff = self.lib.return_lease(lease['id'], self.token, 'done')
         self.assertEqual(self.lib.acknowledge(handoff['id'], self.token, 'stopped')['state'], 'closed')
-        self.assertFalse(self.running)
+        self.assertTrue(self.running)
         self.assertEqual(self.lib.device(self.device['id'])['state'], 'available')
-        self.assertEqual(self.lib.count_claims(), 0)
+        self.assertEqual(self.lib.count_claims(), 1)
 
     def test_observation_rechecks_descriptor_and_storage_identity(self):
         adapter = self.lib.adapter

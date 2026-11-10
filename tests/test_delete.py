@@ -46,6 +46,8 @@ class DeleteTests(unittest.TestCase):
         lease = self.lib.request(request['id'])['lease']
         handoff = self.lib.return_lease(lease['id'], self.token, 'done')
         self.lib.acknowledge(handoff['id'], self.token, 'stopped')
+        self.adapter.stop(self.lib.device(self.device['id']), self.lib.device(self.device['id'])['observation'])
+        self.lib.reconcile()
         return request['id'], lease['id'], handoff['id']
 
     def test_success_removes_inventory_preserves_storage_and_audit(self):

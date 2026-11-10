@@ -405,21 +405,63 @@ class CoreTests(unittest.TestCase):
             with self.assertRaises(Fault):self.lib.borrow('b','s','bad',{'kind':'emulator'},self.token,owner_pid=999)
         self.assertEqual(self.lib.db.execute('SELECT count(*) FROM requests').fetchone()[0],0)
 
-    def test_return_requires_stop_then_stops_idle_emulator(self):
+    def test_return_requires_stopped_ack_then_warm_retains_idle_emulator(self):
         d=self.emulator();a=self.borrow();lid=a['lease']['id']
         h=self.lib.return_lease(lid,self.token,'done')
         self.assertEqual(h['id'],self.lib.return_lease(lid,self.token,'retry')['id'])
         with self.assertRaisesRegex(Fault,'requires_stopped'):self.lib.acknowledge(h['id'],self.token,'paused')
         self.assertEqual(self.lib.device(d['id'])['state'],'returning')
         self.assertEqual(self.lib.acknowledge(h['id'],self.token,'stopped')['state'],'closed')
-        self.assertEqual(self.lib.count_claims(),0)
+        self.assertEqual(self.lib.device(d['id'])['state'],'available')
+        self.assertEqual(self.lib.count_claims(),1)
+        self.assertEqual(self.lib.db.execute('SELECT expires_at FROM emulator_retention WHERE device=?',(d['id'],)).fetchone()[0],self.wall+1800)
+        self.assertFalse(any(c[0]=='stop' for c in self.adapter.calls))
         self.assertEqual(self.lib.acknowledge(h['id'],self.token,'stopped')['resume_permitted'],False)
 
-    def test_stop_failure_retains_slot_and_quarantine(self):
+    def test_retention_stop_failure_retains_slot_and_quarantine(self):
         d=self.emulator();a=self.borrow();f=self.adapter.read();f['fail_stop']=True;self.fixture.write_text(json.dumps(f))
-        self.assertEqual(self.close(a['lease']['id'])['state'],'quarantined')
+        self.assertEqual(self.close(a['lease']['id'])['state'],'closed')
+        self.assertEqual(self.lib.device(d['id'])['state'],'available')
+        self.mono+=1800;self.wall+=1800;self.lib.tick()
+        self.assertEqual(self.lib.device(d['id'])['state'],'quarantined')
         self.assertEqual(self.lib.count_claims(),1)
         self.assertEqual(self.borrow('next')['state'],'queued')
+
+    def test_returned_emulator_is_reused_without_cold_start(self):
+        d=self.emulator();first=self.borrow();self.close(first['lease']['id'])
+        starts=sum(c[0]=='start' for c in self.adapter.calls)
+        second=self.borrow('next')
+        self.assertEqual(second['state'],'active')
+        self.assertEqual(second['lease']['device'],d['id'])
+        self.assertEqual(sum(c[0]=='start' for c in self.adapter.calls),starts)
+        self.assertFalse(any(c[0]=='stop' for c in self.adapter.calls))
+        self.assertEqual(self.lib.count_claims(),1)
+        self.assertIsNone(self.lib.db.execute('SELECT 1 FROM emulator_retention WHERE device=?',(d['id'],)).fetchone())
+
+    def test_expired_retention_stops_and_releases_after_process_exit(self):
+        d=self.emulator();first=self.borrow();self.close(first['lease']['id'])
+        self.mono+=1799;self.wall+=1799;self.lib.tick()
+        self.assertEqual(self.lib.device(d['id'])['state'],'available')
+        self.assertEqual(self.lib.count_claims(),1)
+        self.assertFalse(any(c[0]=='stop' for c in self.adapter.calls))
+        self.mono+=1;self.wall+=1;self.lib.tick()
+        self.assertEqual(self.lib.device(d['id'])['state'],'available')
+        self.assertEqual(self.lib.count_claims(),0)
+        self.assertEqual(sum(c[0]=='stop' for c in self.adapter.calls),1)
+        completed=[e for e in self.lib.history(device=d['id']) if e['type']=='emulator_retention_completed']
+        self.assertTrue(completed[-1]['payload']['process_exit_verified'])
+
+    def test_matching_queued_borrower_reuses_retained_emulator_at_expiry(self):
+        d=self.emulator();first=self.borrow();self.close(first['lease']['id'])
+        waiting=self.lib.borrow('waiting','session','key',{'kind':'emulator'},self.token)
+        self.assertEqual(waiting['state'],'queued')
+        self.mono+=1801;self.wall+=1801;self.lib.tick()
+        request=self.lib.request(waiting['id'])
+        self.assertEqual(request['state'],'active')
+        self.assertEqual(request['lease']['device'],d['id'])
+        self.assertEqual(sum(c[0]=='start' for c in self.adapter.calls),1)
+        self.assertFalse(any(c[0]=='stop' for c in self.adapter.calls))
+        self.assertEqual(self.lib.count_claims(),1)
 
     def test_subprocess_timeout_preparation_retains_claim(self):
         from unittest.mock import patch
@@ -564,6 +606,17 @@ class CoreTests(unittest.TestCase):
         self.emulator();a=self.borrow();self.wall+=100;self.lib.tick()
         self.assertEqual(self.lib.lease(a['lease']['id'])['reason'],'clock_or_sleep_uncertain')
 
+    def test_retention_clock_jump_does_not_shorten_warm_window(self):
+        d=self.emulator();a=self.borrow();self.close(a['lease']['id'])
+        self.wall+=500;self.lib.tick()
+        self.mono+=1799;self.wall+=1799;self.lib.tick()
+        self.assertEqual(self.lib.device(d['id'])['state'],'available')
+        self.assertEqual(self.lib.count_claims(),1)
+        self.assertFalse(any(c[0]=='stop' for c in self.adapter.calls))
+        self.mono+=1;self.wall+=1;self.lib.tick()
+        self.assertEqual(self.lib.count_claims(),0)
+        self.assertEqual(sum(c[0]=='stop' for c in self.adapter.calls),1)
+
     def test_retention_uses_closure_wall_time(self):
         self.emulator();a=self.borrow();self.close(a['lease']['id'])
         self.assertEqual(self.lib.retention()['closed_chains'],0)
@@ -644,8 +697,8 @@ class CoreTests(unittest.TestCase):
         self.lib.tick()
         self.assertEqual(self.lib.lease(h['lease'])['state'], 'closed')
         self.assertEqual(self.lib.device(d['id'])['state'], 'available')
-        self.assertEqual(self.lib.count_claims(), 0)
-        self.assertEqual(sum(c[0] == 'stop' for c in self.adapter.calls), 1)
+        self.assertEqual(self.lib.count_claims(), 1)
+        self.assertFalse(any(c[0] == 'stop' for c in self.adapter.calls))
 
     def test_cancel_during_failed_unlock_retains_ack_and_finishes(self):
         d = self.physical()
@@ -701,26 +754,18 @@ class CoreTests(unittest.TestCase):
         self.assertNotEqual(self.lib.device(d['id'])['state'], 'available')
         self.assertNotEqual(self.lib.lease(a['lease']['id'])['state'], 'closed')
 
-    def test_duplicate_return_ack_does_not_double_stop(self):
-        self.emulator();a=self.borrow();lid=a['lease']['id']
+    def test_duplicate_return_ack_preserves_one_warm_retention_window(self):
+        d=self.emulator();a=self.borrow();lid=a['lease']['id']
         h=self.lib.return_lease(lid,self.token,'done')
-        entered=threading.Event();release=threading.Event();original=self.adapter.stop
-        def slow(d,o):entered.set();release.wait(5);original(d,o)
-        self.adapter.stop=slow
-        results=[]
-        t=threading.Thread(target=lambda:results.append(self.lib.acknowledge(h['id'],self.token,'stopped')))
-        t.start();self.assertTrue(entered.wait(3))
-        self.assertEqual(self.lib.acknowledge(h['id'],self.token,'stopped')['state'],'in_progress')
-        r=self.lib.borrow('b','s','next',{'kind':'emulator'},self.token);self.lib.tick()
-        self.assertEqual(self.lib.request(r['id'])['state'],'queued')
-        with self.assertRaisesRegex(Fault,'in_progress'):
-            self.lib.operator_reconcile(a['lease']['device'],'cannot bypass live operation',stopped=True,operations_ended=True)
-        release.set();t.join(5);self.assertFalse(t.is_alive())
-        self.assertEqual(results[0]['state'],'closed')
-        self.assertEqual(len([c for c in self.adapter.calls if c[0]=='stop']),1)
-        self.lib.tick();new=self.lib.request(r['id']);self.assertEqual(new['state'],'active')
-        self.lib.acknowledge(h['id'],self.token,'stopped')
-        self.assertEqual(self.lib.lease(new['lease']['id'])['state'],'active')
+        self.assertEqual(self.lib.acknowledge(h['id'],self.token,'stopped')['state'],'closed')
+        retry=self.lib.acknowledge(h['id'],self.token,'stopped')
+        self.assertFalse(retry['resume_permitted'])
+        self.assertEqual(self.lib.count_claims(),1)
+        self.assertEqual(self.lib.db.execute('SELECT expires_at FROM emulator_retention WHERE device=?',(d['id'],)).fetchone()[0],self.wall+1800)
+        self.assertFalse(any(c[0]=='stop' for c in self.adapter.calls))
+        next_request=self.borrow('next')
+        self.assertEqual(next_request['state'],'active')
+        self.assertEqual(next_request['lease']['device'],d['id'])
 
     def test_duplicate_recovery_ack_and_return_during_recovery(self):
         self.emulator();a=self.borrow();lid=a['lease']['id']
@@ -1149,7 +1194,7 @@ class SocketTests(unittest.TestCase):
         self.assertTrue(any(p.read_bytes()==b'old journal bytes' for p in self.data.glob('ledger.before-restore-sidecar.*-journal')))
         self.start();self.assertTrue(self.rpc('doctor')['ok'])
 
-    def test_cli_explicit_stopped_return_closes_without_manual_handoff(self):
+    def test_cli_stopped_return_closes_lease_and_keeps_emulator_warm(self):
         admin=(self.runtime/'operator.credential').read_text()
         spec={'avd_name':'fixture','avd_path':'fixture','avd_identity':'fixture','sdk_root':'fixture'}
         self.rpc('register',{'kind':'emulator','alias':'fixture','spec':spec},admin)
@@ -1163,7 +1208,7 @@ class SocketTests(unittest.TestCase):
         self.assertEqual(out['result']['state'],'closed')
         devices=self.rpc('devices')['result']
         self.assertEqual(devices['devices'][0]['state'],'available')
-        self.assertEqual(devices['claims'],[])
+        self.assertEqual(len(devices['claims']),1)
 
     def test_retire_cli_requires_operator_and_stopped_attestation(self):
         admin=(self.runtime/'operator.credential').read_text()

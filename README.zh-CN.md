@@ -11,7 +11,7 @@
 
 1. **借用** —— `device-library borrow` 排队或激活一份 30 分钟租约，返回绑定你属主进程的独占操作 selector。
 2. **直接操作** —— 拿着 selector 用自己的 sim-use 或 adb 驱动设备，协调器不经过手。
-3. **归还** —— `device-library return LEASE_ID --stopped` 声明你的所有操作已停止，完成交接，设备释放给下一个借用方。
+3. **归还** —— `device-library return LEASE_ID --stopped` 声明你的所有操作已停止并关闭租约。健康且在线的模拟器会继续保持可借用 30 分钟，匹配的下一个借用方可直接复用；超时仍空闲时才会关闭模拟器。
 4. **故障安全** —— 每台主机一个协调器，SQLite 账本为唯一事实来源，epoch/lease fence 使过期租约失效；出问题时设备进入隔离等待运维处理，绝不盲目再借出。
 
 ## 30 秒上手

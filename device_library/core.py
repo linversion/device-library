@@ -22,6 +22,7 @@ SCHEMA = 1
 POLICY = "cooperative-v1"
 TTL = 1800
 MAX_LEASE = 7200
+EMULATOR_RETENTION_SECONDS = 30 * 60
 DEFAULT_EMULATOR_CAPACITY = 3
 MAX_EMULATOR_CAPACITY = 64
 
@@ -92,6 +93,8 @@ class Library:
         CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,kind TEXT NOT NULL,alias TEXT NOT NULL,
           spec TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'offline',fence INTEGER NOT NULL DEFAULT 0,
           observation TEXT NOT NULL DEFAULT '{}',observed REAL,version INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS emulator_retention(device TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+          expires_at REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS bindings(id INTEGER PRIMARY KEY,device TEXT,observation TEXT,epoch TEXT,at REAL);
         CREATE TABLE IF NOT EXISTS requests(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE,
           borrower TEXT,session TEXT,request_key TEXT,body TEXT,state TEXT,deadline REAL,created REAL,
@@ -305,6 +308,7 @@ class Library:
             return d
         with self.tx():
             self.db.execute("UPDATE devices SET state='retired',fence=fence+1,version=version+1 WHERE id=?", (device,))
+            self.db.execute("DELETE FROM emulator_retention WHERE device=?", (device,))
             # Runtime instances remain globally accounted; retirement does not
             # imply that an emulator process ended or transfer ownership.
             self.db.execute("UPDATE claims SET device=NULL,state=CASE WHEN state='live' THEN 'foreign' ELSE state END WHERE device=?", (device,))
@@ -851,6 +855,13 @@ class Library:
             if not claimed:
                 return
             self._finish_return(l, h, op)
+        elif kind == "expire-retention":
+            self._expire_retained_emulator(target)
+        elif kind == "finish-retention":
+            op = self.db.execute("SELECT * FROM operations WHERE id=?", (target,)).fetchone()
+            if not op or op["kind"] != "emulator-retention-stop" or op["state"] != "waiting" or op["epoch"] != self.epoch:
+                return
+            self._finish_retention(op)
         elif kind == "allocate":
             r = self.db.execute("SELECT * FROM requests WHERE id=?", (target,)).fetchone()
             if not r or r["state"] != "queued" or r["deadline"] <= self.clock():
@@ -951,10 +962,15 @@ class Library:
     def _control(self):
         self._check_owners()
         now, wall = self.clock(), self.wall()
-        if abs((wall-self.previous_wall)-(now-self.previous_clock)) > 5:
+        clock_adjustment = (wall-self.previous_wall) - (now-self.previous_clock)
+        if abs(clock_adjustment) > 5:
             with self.tx():
                 for l in self.db.execute("SELECT * FROM leases WHERE state='active'").fetchall():
                     self._quarantine(l, "clock_or_sleep_uncertain")
+                # Retention is durably stored in wall time, but within this
+                # coordinator lifetime its 30-minute window follows monotonic
+                # elapsed time. Rebase through any observed wall-clock jump.
+                self.db.execute("UPDATE emulator_retention SET expires_at=expires_at+?", (clock_adjustment,))
                 self.event("clock_discontinuity")
         self.previous_clock, self.previous_wall = now, wall
         expired = []
@@ -1012,8 +1028,135 @@ class Library:
             if not l or h["fence"] != self.device(l["device"])["fence"] or l["state"] != "returning":
                 continue
             self._enqueue_job("finish-return", h["id"], device=l["device"])
+        for op in self.db.execute("""SELECT o.id,o.device FROM operations o JOIN devices d ON d.id=o.device
+                WHERE o.kind='emulator-retention-stop' AND o.state='waiting' AND o.epoch=?
+                AND o.fence=d.fence AND d.state='returning'""", (self.epoch,)).fetchall():
+            self._enqueue_job("finish-retention", op["id"], device=op["device"])
         for r in self.db.execute("SELECT id FROM requests WHERE state='queued' ORDER BY seq").fetchall():
             self._enqueue_job("allocate", r["id"])
+        for row in self.db.execute("""SELECT r.device FROM emulator_retention r
+                JOIN devices d ON d.id=r.device
+                WHERE r.expires_at<=? AND d.kind='emulator' AND d.state='available'
+                ORDER BY r.expires_at""", (wall,)).fetchall():
+            self._enqueue_job("expire-retention", row["device"], device=row["device"])
+
+    def _has_matching_waiter(self, device):
+        return any(self.matches(device, json.loads(row["body"]))
+                   for row in self.db.execute("SELECT body FROM requests WHERE state='queued' AND deadline>?", (self.clock(),)))
+
+    def _retention_block(self, device, reason):
+        with self.tx():
+            d = self.device(device)
+            if d["state"] != "quarantined":
+                self.db.execute("UPDATE devices SET state='quarantined',fence=fence+1 WHERE id=?", (device,))
+            self.db.execute("UPDATE claims SET state='uncertain' WHERE device=?", (device,))
+            self.event("emulator_retention_blocked", device=device, payload={
+                "reason": reason, "occupancy_retained": True, "action": "manual_intervention_required"})
+
+    def _expire_retained_emulator(self, device):
+        retention = self.db.execute("SELECT expires_at FROM emulator_retention WHERE device=?", (device,)).fetchone()
+        d = self.device(device)
+        if (not retention or retention["expires_at"] > self.wall() or d["kind"] != "emulator"
+                or d["state"] != "available"
+                or self.db.execute("SELECT 1 FROM leases WHERE device=? AND state!='closed'", (device,)).fetchone()):
+            return
+        if self._has_matching_waiter(d):
+            return
+
+        inventory = self.reconcile()
+        retention = self.db.execute("SELECT expires_at FROM emulator_retention WHERE device=?", (device,)).fetchone()
+        d = self.device(device)
+        if (not retention or retention["expires_at"] > self.wall() or d["kind"] != "emulator"
+                or d["state"] != "available"
+                or self.db.execute("SELECT 1 FROM leases WHERE device=? AND state!='closed'", (device,)).fetchone()):
+            return
+        if self._has_matching_waiter(d):
+            return
+        if not inventory.get("capacity_trusted") or device in self._isolated_devices:
+            return
+        if d["observation"].get("online") is False:
+            # A complete adapter observation already proves process and transport exit.
+            if self.db.execute("SELECT 1 FROM claims WHERE device=?", (device,)).fetchone():
+                self._retention_block(device, "offline emulator still has an unresolved capacity claim")
+                return
+            with self.tx():
+                self.db.execute("DELETE FROM emulator_retention WHERE device=?", (device,))
+                self.db.execute("UPDATE devices SET state='available',fence=fence+1 WHERE id=?", (device,))
+                self.event("emulator_retention_completed", device=device, payload={
+                    "offline": True, "process_exit_verified": True, "occupancy_released": True})
+            return
+        if d["observation"].get("online") is not True:
+            return
+        if not self.db.execute("SELECT 1 FROM claims WHERE device=? AND state='live'", (device,)).fetchone():
+            self._retention_block(device, "online emulator ownership is not proven")
+            return
+        blocking = self.db.execute("SELECT id FROM operations WHERE device=? AND state IN ('prepared','running','waiting','unknown')", (device,)).fetchone()
+        if blocking:
+            self._retention_block(device, "unresolved coordinator operation " + blocking["id"])
+            return
+
+        with self.tx():
+            current = self.db.execute("SELECT expires_at FROM emulator_retention WHERE device=?", (device,)).fetchone()
+            d = self.device(device)
+            if (not current or current["expires_at"] > self.wall() or d["state"] != "available"
+                    or self._has_matching_waiter(d)
+                    or self.db.execute("SELECT 1 FROM leases WHERE device=? AND state!='closed'", (device,)).fetchone()):
+                return
+            self.db.execute("UPDATE devices SET state='returning' WHERE id=?", (device,))
+            op = self._operation(d, None, "emulator-retention-stop")
+            self.db.execute("UPDATE operations SET state='running' WHERE id=?", (op,))
+            self.event("emulator_retention_stop_started", device=device, operation=op,
+                       payload={"retained_until": current["expires_at"], "waiters": 0})
+        op = self.db.execute("SELECT * FROM operations WHERE id=?", (op,)).fetchone()
+        try:
+            self.external(self.adapter.stop, d, d["observation"])
+            with self.tx():
+                self.db.execute("UPDATE operations SET state='waiting',result=? WHERE id=? AND state='running'",
+                                ('{"stop_requested":true}', op["id"]))
+                self.event("emulator_retention_stop_requested", device=device, operation=op["id"])
+            self._finish_retention(self.db.execute("SELECT * FROM operations WHERE id=?", (op["id"],)).fetchone())
+        except (ObservationError, OSError, ValueError, Fault) as exc:
+            self._retention_failed(op, str(exc) or type(exc).__name__)
+
+    def _finish_retention(self, op):
+        try:
+            inventory = self.reconcile()
+            current = self.db.execute("SELECT * FROM operations WHERE id=?", (op["id"],)).fetchone()
+            d = self.device(op["device"])
+            retention = self.db.execute("SELECT expires_at FROM emulator_retention WHERE device=?", (d["id"],)).fetchone()
+            if (not current or current["kind"] != "emulator-retention-stop" or current["state"] != "waiting"
+                    or current["epoch"] != self.epoch or current["fence"] != d["fence"]
+                    or d["state"] != "returning" or not retention or retention["expires_at"] > self.wall()):
+                return
+            if self.db.execute("SELECT 1 FROM leases WHERE device=? AND state!='closed'", (d["id"],)).fetchone():
+                return
+            if (not inventory.get("capacity_trusted") or d["id"] in self._isolated_devices
+                    or d["observation"].get("online") is not False):
+                with self.tx():
+                    result = {"stop_requested": True, "reason": self.last_observation_error or "emulator process exit pending",
+                              "occupancy_retained": True}
+                    self.db.execute("UPDATE operations SET result=? WHERE id=? AND state='waiting'", (json.dumps(result), op["id"]))
+                return
+            if self.db.execute("SELECT 1 FROM claims WHERE device=?", (d["id"],)).fetchone():
+                raise ObservationError("residual emulator capacity claim after process exit")
+            with self.tx():
+                self.db.execute("DELETE FROM emulator_retention WHERE device=?", (d["id"],))
+                self.db.execute("UPDATE devices SET state='available',fence=fence+1 WHERE id=?", (d["id"],))
+                self.db.execute("UPDATE operations SET state='completed',result=? WHERE id=?",
+                                ('{"offline":true,"process_exit_verified":true}', op["id"]))
+                self.event("emulator_retention_completed", device=d["id"], operation=op["id"], payload={
+                    "offline": True, "process_exit_verified": True, "occupancy_released": True})
+        except (ObservationError, OSError, ValueError, KeyError, Fault) as exc:
+            self._retention_failed(op, str(exc) or type(exc).__name__)
+
+    def _retention_failed(self, op, reason):
+        with self.tx():
+            self.db.execute("UPDATE operations SET state='unknown',result=? WHERE id=?", (
+                json.dumps({"reason": reason, "occupancy_retained": True}), op["id"]))
+            self.db.execute("UPDATE devices SET state='quarantined',fence=fence+1 WHERE id=?", (op["device"],))
+            self.db.execute("UPDATE claims SET state='uncertain' WHERE device=?", (op["device"],))
+            self.event("emulator_retention_failed", device=op["device"], operation=op["id"], payload={
+                "reason": reason, "occupancy_retained": True, "action": "manual_intervention_required"})
 
     def _quarantine(self, l, reason, state="revoked"):
         self.db.execute("UPDATE leases SET state=?,reason=? WHERE id=?", (state, reason, l["id"]))
@@ -1138,6 +1281,7 @@ class Library:
         needs_start = d["kind"] == "emulator" and not d["observation"].get("online")
         with self.tx():
             self.db.execute("UPDATE devices SET state='preparing',fence=fence+1 WHERE id=?", (d["id"],))
+            self.db.execute("DELETE FROM emulator_retention WHERE device=?", (d["id"],))
             d = self.device(d["id"])
             token_hash = self.db.execute("SELECT value FROM meta WHERE key=?", ("request_auth:"+r["id"],)).fetchone()[0]
             now = self.clock()
@@ -1327,6 +1471,8 @@ class Library:
             self.db.execute("UPDATE operations SET state='running' WHERE id=?", (op["id"],))
             self.event("handoff_acknowledged", lease=l["id"], device=l["device"], operation=op["id"], payload={"state": state, "source": source, "physical_exclusion": "cooperative only"})
         if required == "stopped":
+            h = self.db.execute("SELECT * FROM handoffs WHERE id=?", (hid,)).fetchone()
+            op = self.db.execute("SELECT * FROM operations WHERE id=?", (op["id"],)).fetchone()
             return self._finish_return(l, h, op)
         d = self.device(l["device"])
         try:
@@ -1378,8 +1524,8 @@ class Library:
                     return {"state": "returning", "reason": "stop_confirmation_pending",
                             "operation_id": op["id"], "occupancy_retained": True}
                 raise ObservationError("inventory unknown")
-            waiters = any(self.matches(d, json.loads(r["body"])) for r in self.db.execute("SELECT body FROM requests WHERE state='queued'"))
-            if stopping or (d["kind"] == "emulator" and d["observation"].get("online") and (not waiters or h["source"] == "borrower_process_exited")):
+            force_stop = d["kind"] == "emulator" and h["source"] == "borrower_process_exited"
+            if stopping or (force_stop and d["observation"].get("online")):
                 if not stopping:
                     self.external(self.adapter.stop, d, d["observation"])
                     self._return_current(l, h, op)
@@ -1402,15 +1548,23 @@ class Library:
             elif d["kind"] == "physical":
                 raise ObservationError("physical offline")
             self._return_current(l, h, op)
+            expires_at = None
             with self.tx():
                 self.db.execute("UPDATE leases SET state='closed',closed_at=? WHERE id=?", (self.wall(), l["id"]))
                 self.db.execute("UPDATE requests SET state='closed' WHERE id=?", (l["request"],))
                 self.db.execute("UPDATE devices SET state='available',fence=fence+1 WHERE id=?", (d["id"],))
                 if not d["observation"].get("online"):
                     self.db.execute("DELETE FROM claims WHERE device=?", (d["id"],))
+                    self.db.execute("DELETE FROM emulator_retention WHERE device=?", (d["id"],))
+                elif d["kind"] == "emulator":
+                    expires_at = self.wall() + EMULATOR_RETENTION_SECONDS
+                    self.db.execute("INSERT OR REPLACE INTO emulator_retention(device,expires_at) VALUES(?,?)",
+                                    (d["id"], expires_at))
                 self.db.execute("UPDATE operations SET state='completed',result=? WHERE id=?", ('{"baseline":"retained; borrower changes unobserved"}', op["id"]))
                 self.db.execute("UPDATE handoffs SET state='completed' WHERE id=?", (h["id"],))
-                self.event("lease_closed", device=d["id"], lease=l["id"], operation=op["id"], payload={"baseline": "retained; borrower changes unobserved"})
+                self.event("lease_closed", device=d["id"], lease=l["id"], operation=op["id"], payload={
+                    "baseline": "retained; borrower changes unobserved",
+                    "emulator_retained_until": expires_at if d["kind"] == "emulator" and d["observation"].get("online") else None})
             return self.lease(l["id"])
         except (ObservationError, OSError, ValueError) as exc:
             self.fail_operation(op["id"], l["id"], d["id"], str(exc) if isinstance(exc, (ObservationError, Fault)) else type(exc).__name__)

@@ -29,6 +29,8 @@ device-library --credential-file ./my-loan.credential return LEASE_ID --reason d
 
 Without `--stopped`, `return` only requests the handoff, exits 3, and prints the required `handoff acknowledge HANDOFF_ID --state stopped` next action.
 
+After a normal return, a healthy online emulator is available for matching requests and remains counted against emulator capacity for 30 minutes. A matching queued borrower reuses it without a cold start. When the window expires, maintenance stops it only if no matching request is waiting; capacity is released only after a complete observation confirms the process exited. Physical-device return behavior is unchanged.
+
 ## Retrieving a lost request or lease ID
 
 If you lost the printed request or lease ID, look your request up by the identity you borrowed with:

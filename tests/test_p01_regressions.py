@@ -86,12 +86,15 @@ class LeaseViewTests(unittest.TestCase):
         self.assert_unusable(failed, 'revoked')
         self.assertIsNotNone(failed['lease']['attention'])
 
-    def test_return_stop_failure_does_not_leave_request_active(self):
+    def test_retention_stop_failure_does_not_leave_slot_available(self):
         self.emulator(); first = self.borrow()
         f = self.adapter.read(); f['fail_stop'] = True; self.fixture.write_text(json.dumps(f))
-        self.assertEqual(self.close(first['lease']['id'])['state'], 'quarantined')
-        self.assert_unusable(self.lib.request(first['id']), 'revoked')
-        self.assertIsNotNone(self.lib.devices()[0]['attention'])
+        self.assertEqual(self.close(first['lease']['id'])['state'], 'closed')
+        self.assertEqual(self.lib.device(first['lease']['device'])['state'], 'available')
+        self.mono += 1800; self.wall += 1800; self.lib.tick()
+        self.assertEqual(self.lib.device(first['lease']['device'])['state'], 'quarantined')
+        self.assertEqual(self.lib.count_claims(), 1)
+        self.assertEqual(self.lib.request(first['id'])['state'], 'closed')
 
     def test_recovery_pending_retry_and_completed_ack_return_original_result(self):
         self.emulator(); first = self.borrow(); lid = first['lease']['id']
