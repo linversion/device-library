@@ -89,7 +89,6 @@ class AdapterLifecycleTests(unittest.TestCase):
         starts = [args for args in self.calls if args[0] == '/usr/bin/env']
         self.assertEqual(starts, [[
             '/usr/bin/env', 'ANDROID_AVD_HOME=' + str(self.root),
-            'ANDROID_HOME=/sdk', 'ANDROID_SDK_ROOT=/sdk',
             'android', 'emulator', 'start', self.launch_name]])
         self.assertEqual(self.lib.renew(lease['id'], self.token)['state'], 'active')
         handoff = self.lib.return_lease(lease['id'], self.token, 'done')

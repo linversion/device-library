@@ -237,8 +237,6 @@ class AndroidAdapter:
         self.validate_registration("emulator", spec)
         command = ["/usr/bin/env",
                    "ANDROID_AVD_HOME="+str(Path(spec["avd_path"]).resolve().parent),
-                   "ANDROID_HOME="+str(Path(spec["sdk_root"]).resolve()),
-                   "ANDROID_SDK_ROOT="+str(Path(spec["sdk_root"]).resolve()),
                    self.android, "emulator", "start", spec["avd_name"]]
         # Android CLI blocks until ready; cold boots need more than the default
         # command timeout. Do not poll readiness or retry the launch here.

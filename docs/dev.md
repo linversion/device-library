@@ -69,7 +69,7 @@ reason `borrower_process_unknown`. Pre-upgrade records without an owner advertis
   second apart, using fresh output paths; unreadable or invalid output fails immediately, and three missing outputs fail preparation.
 - Emulator lifecycle is delegated to Android CLI: `android emulator start <avd>` blocks until the CLI reports
   the emulator fully ready, and `android emulator stop <serial>` completes shutdown. Starts inherit explicit
-  `ANDROID_AVD_HOME`, `ANDROID_HOME` and `ANDROID_SDK_ROOT` for the registered storage and SDK.
+  `ANDROID_AVD_HOME` for the registered storage. SDK variables are not injected because they can redirect `android` to another binary.
   The start command has a 900-second timeout and uses the ordinary command runner's process-group cleanup on
   timeout. Startup output is discarded so inherited emulator streams cannot keep a capture pipe open after CLI exit.
   Device-library does not monitor startup logs, poll boot readiness, retry rendering failures, or issue

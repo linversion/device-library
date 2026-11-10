@@ -68,7 +68,7 @@ device-library --credential-file ~/.device-library-runtime/operator.credential \
 ```
 
 Duplicate AVD names across SDK/AVD roots are unsupported and block discovery.
-Starts use `android emulator start <avd>` with explicit ANDROID_AVD_HOME, ANDROID_HOME and ANDROID_SDK_ROOT,
+Starts use `android emulator start <avd>` with explicit ANDROID_AVD_HOME only.
 and block until Android CLI reports the emulator fully ready (900-second command timeout).
 Shutdown uses only `android emulator stop <serial>` and waits for Android CLI to finish.
 Device-library does not monitor startup logs, retry llvmpipe boots, or save snapshots itself;
