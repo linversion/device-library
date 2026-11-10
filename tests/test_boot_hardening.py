@@ -89,8 +89,9 @@ class EmulatorGpuStartTests(unittest.TestCase):
         self.assertEqual(watch.call_count, 2)
         for call in watch.call_args_list:
             command = call.args[1]
-            self.assertEqual(command[-6:-2], ['-gpu', 'swiftshader_indirect', '-snapshot', 'default'])
-            self.assertTrue(command[-9].endswith('/sdk/emulator/emulator'))
+            self.assertEqual(command[-4:-2], ['-gpu', 'swiftshader_indirect'])
+            self.assertEqual(command[-2:], ['-snapshot', 'default'])
+            self.assertTrue(command[-7].endswith('/sdk/emulator/emulator'))
 
     def test_start_software_rendering_twice_fails_with_named_reason(self):
         with patch.object(AndroidAdapter, '_start_watched', autospec=True,
@@ -115,7 +116,7 @@ class EmulatorGpuStartTests(unittest.TestCase):
         calls = []
         device = {**self.device, 'spec': {**self.device['spec'], 'gpu': 'swiftshader_indirect'}}
         AndroidAdapter(runner=lambda args: calls.append(args)).start(device)
-        self.assertEqual(calls[0][-6:-2], ['-gpu', 'swiftshader_indirect', '-snapshot', 'default'])
+        self.assertEqual(calls[0][-4:], ['-gpu', 'swiftshader_indirect', '-snapshot', 'default'])
 
     def test_invalid_gpu_mode_rejected_before_launch(self):
         for gpu in ('-gpu=off', '', 3):

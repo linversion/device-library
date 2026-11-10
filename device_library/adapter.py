@@ -261,7 +261,7 @@ class AndroidAdapter:
                    "ANDROID_HOME="+str(Path(spec["sdk_root"]).resolve()),
                    "ANDROID_SDK_ROOT="+str(Path(spec["sdk_root"]).resolve()),
                    emulator,
-                   "-avd", spec["avd_name"], "-gpu", gpu, "-snapshot", "default", "-no-snapshot-save", "false"]
+                   "-avd", spec["avd_name"], "-gpu", gpu, "-snapshot", "default"]
         if self.runner != self._run:
             return self.runner(command)
         log = self._start_log(spec)
