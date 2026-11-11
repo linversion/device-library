@@ -10,7 +10,8 @@ import threading
 import time
 import unittest
 
-from device_library.adapter import AndroidAdapter, FakeAdapter, ObservationError, avd_identity
+from device_library.adapter import (AndroidAdapter, CredentialPolicyConflict,
+                                    FakeAdapter, ObservationError, avd_identity)
 from device_library.core import Library, Fault
 from device_library import process
 from unittest.mock import patch
@@ -909,7 +910,7 @@ class AdapterTests(unittest.TestCase):
                 AndroidAdapter(runner=runner).recover(
                     self.device('physical'),{'serial':'pixel','online':True},'wake')
         self.assertGreater(len(reads),1)
-        self.assertLessEqual(len(reads),21)
+        self.assertLessEqual(len(reads),22)  # one preflight plus at most 21 post-wake reads
 
     def test_wake_policy_read_receives_remaining_time_budget(self):
         calls=[]
@@ -924,9 +925,8 @@ class AdapterTests(unittest.TestCase):
         with patch('device_library.adapter.subprocess.Popen',FakePopen):
             AndroidAdapter().recover(self.device('physical'),{'serial':'pixel','online':True},'wake')
         budgets=[timeout for args,timeout in calls if 'policy' in args]
-        self.assertEqual(len(budgets),1)
-        self.assertGreater(budgets[0],0)
-        self.assertLessEqual(budgets[0],2)
+        self.assertEqual(len(budgets),2)  # bounded preflight, then bounded unlock verification
+        self.assertTrue(all(0 < budget <= 2 for budget in budgets))
 
     def test_wake_deadline_stops_before_attempt_limit(self):
         clock=iter([0,0,1.95,2.01]);reads=[]
@@ -937,7 +937,7 @@ class AdapterTests(unittest.TestCase):
              patch('device_library.adapter.time.sleep') as sleep:
             with self.assertRaisesRegex(ObservationError,'unlock not verified'):
                 AndroidAdapter(runner=runner).recover(self.device('physical'),{'serial':'pixel','online':True},'wake')
-        self.assertEqual(len(reads),1)
+        self.assertEqual(len(reads),2)  # preflight plus one post-wake read before the deadline
         self.assertAlmostEqual(sleep.call_args.args[0],.05)
 
     @patch("device_library.adapter.time.sleep")
@@ -993,9 +993,14 @@ class AdapterTests(unittest.TestCase):
             with self.subTest(policy=policy):
                 def runner(args):
                     return policy if 'policy' in args else '1'
-                with self.assertRaisesRegex(ObservationError, 'unlock not verified'):
-                    AndroidAdapter(runner=runner).recover(
-                        self.device('physical'), {'serial':'pixel','online':True}, 'wake')
+                if 'isKeyguardSecure=true' in policy or 'mKeyguardSecure=true' in policy:
+                    with self.assertRaises(CredentialPolicyConflict):
+                        AndroidAdapter(runner=runner).recover(
+                            self.device('physical'), {'serial':'pixel','online':True}, 'wake')
+                else:
+                    with self.assertRaisesRegex(ObservationError, 'unlock not verified'):
+                        AndroidAdapter(runner=runner).recover(
+                            self.device('physical'), {'serial':'pixel','online':True}, 'wake')
 
     def test_each_legacy_keyguard_field_retains_original_verdict(self):
         for field in ('isStatusBarKeyguard', 'mShowingLockscreen',

@@ -17,6 +17,20 @@ class VerificationError(ObservationError):
     """Commands ended, but an observed postcondition did not pass verification."""
 
 
+class CredentialPolicyConflict(VerificationError):
+    """A secure lock credential is incompatible with the registered wake policy."""
+    code = "screen_credential_policy_conflict"
+    message = ("lockscreen credential present, conflicting with the "
+               "no-credential-wake policy.")
+    remedy = ("Remove the credential manually on the device, then retry with a "
+              "new request key; or change the device registration policy to one "
+              "that supports credentials.")
+
+    def result(self):
+        return {"code": self.code, "message": self.message, "remedy": self.remedy,
+                "action_taken": False}
+
+
 class AndroidAdapter:
     """Fail-closed discovery. Commands always address an explicit target.
 
@@ -292,7 +306,7 @@ class AndroidAdapter:
             return {"healthy": False, "recoveries": []}
         if device["kind"] == "physical" and device["spec"].get("model") == "Pixel 7" and device["spec"].get("lock_policy") == "no-credential-wake":
             if self._credential_reported(observation["serial"]):
-                raise ObservationError("lockscreen credential present, conflicting with no-credential-wake policy: remove the lockscreen credential or change the registered lock policy")
+                raise CredentialPolicyConflict(CredentialPolicyConflict.message)
             actions.append({"kind": "wake", **self.recover(device, observation, "wake")})
         if device["kind"] == "emulator":
             nodes = self.layout(observation["serial"])
@@ -305,12 +319,11 @@ class AndroidAdapter:
 
         A no-credential-wake registration cannot be woken past a PIN, pattern or
         password, so a reported credential fails preparation before any wake
-        retry. Unreadable or unrecognized lock-settings output reports nothing:
-        the bounded unlock verification then remains the only net, exactly as
-        before this precheck existed.
+        retry. Unreadable or unrecognized lock-settings output reports nothing;
+        recover() then checks for explicit secure-keyguard evidence before wake.
         """
         try:
-            dump = self.adb_target(serial, "shell", "dumpsys", "lock_settings")
+            dump = self.adb_target(serial, "shell", "dumpsys", "lock_settings", timeout=2)
         except ObservationError:
             return False
         types = re.findall(r"\bCredentialType:\s*(\w+)", dump)
@@ -337,6 +350,21 @@ class AndroidAdapter:
                         and all(v == "false" for _, v in modern))
         return unlocked and not credential
 
+    @staticmethod
+    def _policy_has_credential(policy):
+        fields = re.findall(
+            r"\b(isKeyguardSecure|mKeyguardSecure|keyguardSecure)\s*[=:]\s*(true|false)\b",
+            policy)
+        return any(value == "true" for _, value in fields)
+
+    def _verify_no_credential(self, serial):
+        # Read an explicit secure-keyguard signal before sending any wake or
+        # dismiss action. A locksettings get-disabled=false result is ambiguous:
+        # AOSP also reports false for the no-credential Swipe lock screen.
+        policy = self.adb_target(serial, "shell", "dumpsys", "window", "policy", timeout=2)
+        if self._policy_has_credential(policy):
+            raise CredentialPolicyConflict(CredentialPolicyConflict.message)
+
     def _verify_unlocked(self, serial):
         # Wake/dismiss can finish while keyguard is still leaving doze. Bound
         # both observations and elapsed time; each real adb read shares the budget.
@@ -360,6 +388,7 @@ class AndroidAdapter:
         if kind == "wake":
             if device["kind"] != "physical" or device["spec"].get("model") != "Pixel 7" or device["spec"].get("lock_policy") != "no-credential-wake":
                 raise ObservationError("wake policy not registered")
+            self._verify_no_credential(serial)
             self.adb_target(serial, "shell", "input", "keyevent", "KEYCODE_WAKEUP")
             self.adb_target(serial, "shell", "wm", "dismiss-keyguard")
             self._verify_unlocked(serial)

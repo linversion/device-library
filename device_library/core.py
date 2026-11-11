@@ -15,7 +15,7 @@ import functools
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .adapter import ObservationError, VerificationError
+from .adapter import CredentialPolicyConflict, ObservationError, VerificationError
 from . import process
 
 SCHEMA = 1
@@ -669,6 +669,17 @@ class Library:
                 out["state"] = "expired"  # Preserve the terminal queue outcome.
             for key in ("selector", "usable", "reason", "remedy", "attention"):
                 out[key] = view.get(key)
+            if row["state"] == "failed":
+                failed = self.db.execute(
+                    "SELECT result FROM operations WHERE lease=? AND kind='prepare' "
+                    "AND state='failed' ORDER BY created DESC LIMIT 1",
+                    (lease["id"],)).fetchone()
+                failure = json.loads(failed[0]) if failed and failed[0] else None
+                if failure and failure.get("code") == CredentialPolicyConflict.code:
+                    out["state"] = "failed"
+                    out["reason"] = failure["code"]
+                    out["failure"] = failure
+                    out["remedy"] = failure["remedy"]
         out["effective_state"] = out["state"]
         return out
 
@@ -1318,17 +1329,35 @@ class Library:
                 self.db.execute("UPDATE devices SET state='loaned' WHERE id=?", (d["id"],))
                 self.db.execute("UPDATE operations SET state='completed',result=? WHERE id=?", (json.dumps(prepared), op))
                 self.event("lease_active", device=d["id"], lease=lid, request=r["id"], operation=op, payload={"selector": d["observation"], "preparation": prepared, "baseline": "retained; not clean-certified"})
+        except CredentialPolicyConflict as exc:
+            self.fail_operation(op, lid, d["id"], str(exc), ended=True,
+                                terminal_failure=exc.result())
         except (ObservationError, OSError, ValueError) as exc:
             self.fail_operation(op, lid, d["id"], str(exc) if isinstance(exc, ObservationError) else type(exc).__name__,
                                 ended=isinstance(exc, VerificationError))
 
-    def fail_operation(self, op, lease, device, reason, *, ended=False):
+    def fail_operation(self, op, lease, device, reason, *, ended=False, terminal_failure=None):
         with self.tx():
             own = self.db.execute("SELECT * FROM operations WHERE id=?", (op,)).fetchone()
             current = self.db.execute("SELECT * FROM leases WHERE id=?", (lease,)).fetchone()
             if not own or not current or current["state"] == "closed" or own["fence"] != self.device(device)["fence"]:
                 self.db.execute("UPDATE operations SET state='unknown',result=? WHERE id=?", (json.dumps({"reason": reason, "stale_completion": True}), op))
                 self.event("stale_operation_completion", device=device, lease=lease, operation=op)
+                return
+            if terminal_failure and current["state"] == "reserved" and own["kind"] == "prepare":
+                # This failure was detected before any wake action. It is safe
+                # to close the ungranted lease and make the physical device
+                # available; this is a known precondition, not an unknown action.
+                self.db.execute("UPDATE operations SET state='failed',result=? WHERE id=?",
+                                (json.dumps(terminal_failure), op))
+                self.db.execute("UPDATE leases SET state='closed',reason=?,closed_at=? WHERE id=?",
+                                (terminal_failure["code"], self.wall(), lease))
+                self.db.execute("UPDATE requests SET state='failed' WHERE id=?", (current["request"],))
+                state = "available" if self.device(device)["observation"].get("online") else "offline"
+                self.db.execute("UPDATE devices SET state=? WHERE id=?", (state, device))
+                self.db.execute("DELETE FROM claims WHERE key=?", ("reservation:"+op,))
+                self.event("operation_failed", device=device, lease=lease, operation=op,
+                           payload=terminal_failure)
                 return
             self.db.execute("UPDATE operations SET state=?,result=? WHERE id=?",
                             ("failed" if ended else "unknown", json.dumps({"reason": reason}), op))

@@ -75,14 +75,17 @@ reason `borrower_process_unknown`. Pre-upgrade records without an owner advertis
   Device-library does not monitor startup logs, poll boot readiness, retry rendering failures, or issue
   snapshot-save commands. GPU and snapshot behavior belong to Android CLI and the AVD configuration.
   Normal inventory, identity and preparation checks still run after the command returns.
-- Pixel 7 preparation first reads `dumpsys lock_settings`: a reported `CredentialType` other than `NONE` (or a nonzero
-  `Quality` on older formats) conflicts with the no-credential-wake policy and fails preparation immediately with a
-  remedy instead of wake retries. Unreadable or unrecognized output reports nothing, leaving the bounded unlock
-  verification as the only net.
-- Pixel 7 wake recovery uses WAKEUP and dismiss-keyguard, then reobserves keyguard policy (at most two seconds and 21 reads,
-  100 ms apart) until explicit unlock evidence appears. Verification requires explicit `isStatusBarKeyguard`, `mShowingLockscreen`,
-  `mKeyguardShowing` or `isKeyguardShowing=false` evidence without contradictory true/secure fields; on Android 15, absent those
-  legacy fields, both `inputRestricted=false` and `dreaming=false` are required. Unexpected credential challenges fail closed.
+- Pixel 7 `no-credential-wake` preparation first reads `dumpsys lock_settings` with a two-second timeout. A reported
+  `CredentialType` other than `NONE` (or a nonzero `Quality` on older formats) returns structured
+  `screen_credential_policy_conflict` before any wake action; the request fails terminally, its ungranted lease closes,
+  and the device becomes available. If the lock-settings dump is unreadable or unrecognized, wake recovery still checks
+  window policy for explicit `isKeyguardSecure=true`, `mKeyguardSecure=true` or `keyguardSecure=true` with a two-second
+  timeout before WAKEUP or dismiss-keyguard. The remedy is to remove the credential manually and retry with a new request
+  key, or change the registration policy. Otherwise wake recovery uses WAKEUP and dismiss-keyguard, then reobserves keyguard
+  policy (at most two seconds and 21 reads, 100 ms apart) until explicit unlock evidence appears. Verification requires
+  explicit `isStatusBarKeyguard`, `mShowingLockscreen`, `mKeyguardShowing` or `isKeyguardShowing=false` evidence without
+  contradictory true/secure fields; on Android 15, absent those legacy fields, both `inputRestricted=false` and
+  `dreaming=false` are required.
 - Emulator ANR recovery accepts Android CLI JSON elements with package/packageName=`android`, resourceId=`android:id/aerr_close`,
   enabled=true and integer bounds (object or four-item array), plus system-process/System UI ANR text and a system ANR window
   from dumpsys. It clicks the observed bounds once and verifies the dialog cleared and device health responds. Unrecognized or

@@ -329,6 +329,7 @@ class AdapterLifecycleTests(unittest.TestCase):
         self.assertEqual(self.lib.count_claims(), 0)
         self.assertEqual(sum(args[:3] == ['android', 'emulator', 'stop'] for args in self.calls), 1)
 
+
     def test_pending_stop_restart_fences_and_requires_operator_attestation(self):
         request = self.borrow()
         self.delayed_stop = True
@@ -484,6 +485,83 @@ class AdapterLifecycleTests(unittest.TestCase):
         self.assertEqual(self.lib.device(self.device['id'])['state'], 'quarantined')
         self.assertEqual(self.lib.count_claims(), 1)
         self.assertEqual(sum(args[:2] == ['android', 'layout'] for args in self.calls), 3)
+
+
+class CredentialPolicyConflictTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name).resolve()
+        self.calls = []
+        self.serial = 'pixel-7'
+
+        def run(args):
+            self.calls.append(args)
+            if args == ['adb', 'devices', '-l']:
+                return 'List of devices attached\npixel-7 device transport_id:1\n'
+            if args == ['ps', '-axo', 'pid=,comm=']:
+                return ''
+            if args == ['adb', '-s', self.serial, 'shell', 'getprop', 'ro.serialno']:
+                return 'PX7-HARDWARE\n'
+            if args == ['adb', '-s', self.serial, 'shell', 'getprop', 'ro.product.model']:
+                return 'Pixel 7\n'
+            if args == ['adb', '-s', self.serial, 'shell', 'dumpsys', 'lock_settings']:
+                return 'User 0\n    Quality: 131072\n    CredentialType: PIN\n'
+            if args == ['adb', '-s', self.serial, 'shell', 'dumpsys', 'window', 'policy']:
+                return 'mKeyguardSecure=true mKeyguardShowing=true inputRestricted=true'
+            if args == ['adb', '-s', self.serial, 'shell', 'getprop', 'sys.boot_completed']:
+                return '1\n'
+            if args == ['adb', '-s', self.serial, 'shell', 'dumpsys', 'window', 'windows']:
+                return 'mCurrentFocus=Keyguard\n'
+            if args == ['adb', '-s', self.serial, 'shell', 'input', 'keyevent', 'KEYCODE_WAKEUP']:
+                return ''
+            if args == ['adb', '-s', self.serial, 'shell', 'wm', 'dismiss-keyguard']:
+                return ''
+            self.fail(f'unexpected device command: {args}')
+
+        self.adapter = AndroidAdapter(runner=run)
+        self.lib = Library(self.root / 'ledger', self.adapter, initialize=True)
+        self.device = self.lib.register('physical', 'Pixel 7', {
+            'hardware_serial': 'PX7-HARDWARE', 'model': 'Pixel 7',
+            'serials': [self.serial], 'lock_policy': 'no-credential-wake'})
+        self.token = 'test-token-' * 8
+
+    def tearDown(self):
+        self.lib.db.close()
+        self.temp.cleanup()
+
+    def test_locked_credential_conflict_fails_once_with_remedy_and_releases_lease(self):
+        with patch('device_library.adapter.time.sleep'):
+            queued = self.lib.borrow('worker', 'session', 'credential-conflict',
+                                     {'kind': 'physical', 'device': self.device['id']}, self.token)
+            self.lib.tick()
+
+        result = self.lib.request(queued['id'])
+        self.assertEqual(result['state'], 'failed')
+        self.assertEqual(result['effective_state'], 'failed')
+        self.assertEqual(result['failure']['code'], 'screen_credential_policy_conflict')
+        self.assertIn('lockscreen credential', result['failure']['message'])
+        self.assertIn('remove the credential manually', result['failure']['remedy'].lower())
+        self.assertIn('change the device registration policy', result['failure']['remedy'].lower())
+        self.assertFalse(result['failure']['action_taken'])
+        self.assertEqual(result['lease']['state'], 'closed')
+        self.assertEqual(result['lease']['reason'], 'screen_credential_policy_conflict')
+        self.assertEqual(self.lib.device(self.device['id'])['state'], 'available')
+        self.assertEqual(self.lib.count_claims(), 0)
+        self.assertFalse(any('KEYCODE_WAKEUP' in args or 'dismiss-keyguard' in args
+                             for args in self.calls))
+        self.assertFalse(any(event['type'] == 'operation_unknown'
+                             for event in self.lib.history()))
+
+        credential_reads = sum('lock_settings' in args for args in self.calls)
+        self.assertEqual(credential_reads, 1)
+        repeated = self.lib.borrow('worker', 'session', 'credential-conflict',
+                                   {'kind': 'physical', 'device': self.device['id']}, self.token)
+        self.assertEqual(repeated['id'], queued['id'])
+        self.assertEqual(repeated['state'], 'failed')
+        self.lib.tick()
+        self.assertEqual(sum('lock_settings' in args for args in self.calls), credential_reads)
+        self.assertEqual(sum('policy' in args for args in self.calls), 0)
+        self.assertEqual(self.lib.count_claims(), 0)
 
 
 if __name__ == '__main__':
