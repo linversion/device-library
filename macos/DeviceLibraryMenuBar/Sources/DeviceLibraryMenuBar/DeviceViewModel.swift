@@ -10,6 +10,7 @@ struct ActionMessage: Equatable {
 @MainActor
 final class DeviceViewModel: ObservableObject {
     @Published private(set) var devices: [Device] = []
+    @Published private(set) var claims: [Claim] = []
     @Published private(set) var doctor: Doctor?
     @Published private(set) var lastError: String?
     @Published private(set) var lastRefresh: Date?
@@ -50,6 +51,13 @@ final class DeviceViewModel: ObservableObject {
 
     var anomalies: [Device] {
         visibleDevices.filter(\.isAnomaly)
+    }
+
+    /// The borrower purpose label (借用时填的 --task) claimed for this
+    /// device; nil when the loan carried no label or the device is not
+    /// claimed.
+    func task(for device: Device) -> String? {
+        claims.task(forDevice: device.id)
     }
 
     var serviceDegraded: Bool {
@@ -97,6 +105,7 @@ final class DeviceViewModel: ObservableObject {
         do {
             let snapshot = try await runBlocking { try self.client.snapshot() }
             devices = snapshot.devices
+            claims = snapshot.claims
             doctor = snapshot.doctor
             lastError = nil
             lastRefresh = Date()
@@ -194,5 +203,11 @@ enum DevicePresenter {
 
     static func kindSymbol(_ kind: String) -> String {
         kind == "physical" ? "iphone" : "desktopcomputer"
+    }
+
+    /// Menu label for the borrower purpose tag; unlabeled loans read 未标注.
+    static func taskLabel(_ task: String?) -> String {
+        guard let task, !task.isEmpty else { return "未标注" }
+        return task
     }
 }

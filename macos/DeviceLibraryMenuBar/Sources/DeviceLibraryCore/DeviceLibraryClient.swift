@@ -92,6 +92,7 @@ public final class DeviceLibraryClient: @unchecked Sendable {
         let payload = try devices()
         let doctor = try? doctor()
         return DeviceSnapshot(devices: payload.devices,
+                              claims: payload.claims,
                               inventoryComplete: payload.inventoryComplete,
                               doctor: doctor)
     }

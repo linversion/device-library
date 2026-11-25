@@ -93,7 +93,10 @@ let devicesListFixture = """
         }
       }
     ],
-    "claims": [{"key": "emulator-5554", "device": "13a6744c1152447da5e495f87c8ae4b7", "state": "live"}],
+    "claims": [
+      {"key": "emulator-5554", "device": "13a6744c1152447da5e495f87c8ae4b7", "state": "live", "task": "checkout-test"},
+      {"key": "emulator-5556", "device": "4d39988de0e84d9dba565b2482a6033d", "state": "live", "task": ""}
+    ],
     "inventory_complete": true
   }
 }
@@ -138,6 +141,15 @@ do {
     check(broken.anomalyReason == "borrower_process_exited", "devices list: anomaly reason surfaced")
     check(broken.attention?.borrower == "alice", "devices list: attention borrower parsed")
     check(broken.observation?.serial == "emulator-5554", "devices list: serial parsed")
+    check(payload.claims.count == 2, "devices list: claims parsed")
+    check(payload.claims[0].task == "checkout-test", "devices list: claim task label parsed")
+    check(payload.claims[1].task == "", "devices list: unlabeled claim task parsed as empty")
+    check(payload.claims.task(forDevice: "13a6744c1152447da5e495f87c8ae4b7") == "checkout-test",
+          "claims: task lookup by device")
+    check(payload.claims.task(forDevice: "4d39988de0e84d9dba565b2482a6033d") == nil,
+          "claims: unlabeled device has no task (menu shows 未标注)")
+    check(payload.claims.task(forDevice: "unknown") == nil,
+          "claims: unclaimed device has no task")
     check(runner.calls == [FakeRunner.Call(executable: "/fake/device-library",
                                            arguments: ["devices", "list"])],
           "devices list: exact CLI invocation")
@@ -159,7 +171,31 @@ do {
     check(false, "doctor parsing threw: \(error)")
 }
 
-// 3. reconcile builds the formal operator command with both attestations.
+// 3. a legacy devices list reply without claims decodes with none, and
+//    the snapshot read model carries task labels through.
+do {
+    let runner = FakeRunner()
+    runner.responses = [FakeRunner.json(
+        #"{"schema_version":1,"ok":true,"result":{"devices":[],"inventory_complete":true}}"#)]
+    let payload = try makeClient(runner).devices()
+    check(payload.claims.isEmpty, "devices list: missing claims decodes as empty (legacy coordinator)")
+} catch {
+    check(false, "legacy devices list parsing threw: \(error)")
+}
+
+do {
+    let runner = FakeRunner()
+    runner.responses = [FakeRunner.json(devicesListFixture), FakeRunner.json(doctorFixture)]
+    let snapshot = try makeClient(runner).snapshot()
+    check(snapshot.task(forDevice: "13a6744c1152447da5e495f87c8ae4b7") == "checkout-test",
+          "snapshot: task label carried through to the read model")
+    check(snapshot.task(forDevice: "4d39988de0e84d9dba565b2482a6033d") == nil,
+          "snapshot: unlabeled device reads as no task (menu shows 未标注)")
+} catch {
+    check(false, "snapshot threw: \(error)")
+}
+
+// 4. reconcile builds the formal operator command with both attestations.
 do {
     let credential = FileManager.default.temporaryDirectory
         .appendingPathComponent("op-\(UUID().uuidString).credential")
@@ -186,7 +222,7 @@ do {
     check(false, "reconcile threw: \(error)")
 }
 
-// 4. reconcile refuses before touching the CLI when the operator
+// 5. reconcile refuses before touching the CLI when the operator
 //    credential file is missing.
 do {
     let runner = FakeRunner()
@@ -205,7 +241,7 @@ do {
     check(runner.calls.isEmpty, "reconcile: CLI never invoked without credential")
 }
 
-// 5. server refusal surfaces the reason and exit code.
+// 6. server refusal surfaces the reason and exit code.
 do {
     let runner = FakeRunner()
     runner.responses = [FakeRunner.json(
@@ -225,7 +261,7 @@ do {
     }
 }
 
-// 6. non-JSON crash output surfaces stderr instead of a decode error.
+// 7. non-JSON crash output surfaces stderr instead of a decode error.
 do {
     let runner = FakeRunner()
     runner.responses = [.success(CommandOutput(stdout: Data("not json".utf8),
@@ -243,7 +279,7 @@ do {
     }
 }
 
-// 7. an incomplete observation during reconcile is reported, not mistaken
+// 8. an incomplete observation during reconcile is reported, not mistaken
 //    for success.
 do {
     let credential = FileManager.default.temporaryDirectory

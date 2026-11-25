@@ -58,6 +58,24 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(self.lib.request(rs[3]['id'])['state'],'active')
         self.assertEqual(self.lib.count_claims(),3)
 
+    def test_claims_and_lease_show_carry_borrow_task_label(self):
+        d1=self.emulator('A');d2=self.emulator('B')
+        labeled=self.borrow('labeled',task='checkout-device')
+        unlabeled=self.borrow('unlabeled')
+        self.assertEqual([labeled['state'],unlabeled['state']],['active','active'])
+        by_device={c['device']:c['task'] for c in self.lib.claims()}
+        self.assertEqual(by_device[d1['id']],'checkout-device')
+        self.assertEqual(by_device[d2['id']],'')
+        self.assertEqual(self.lib.lease(labeled['lease']['id'])['task'],'checkout-device')
+        self.assertEqual(self.lib.lease(unlabeled['lease']['id'])['task'],'')
+        self.close(labeled['lease']['id']);self.lib.tick()
+        self.assertTrue(all(c['task']=='' for c in self.lib.claims() if c['device']==d1['id']))
+        # A closed lease keeps its historical label; a device-less foreign claim has none.
+        self.assertEqual(self.lib.lease(labeled['lease']['id'])['task'],'checkout-device')
+        with self.lib.tx():
+            self.lib.db.execute("INSERT INTO claims VALUES('orphan',NULL,'foreign',NULL)")
+        self.assertEqual({c['key']:c['task'] for c in self.lib.claims()}['orphan'],'')
+
     def test_invalid_nonfinite_deadline_rejected_before_persistence(self):
         self.emulator()
         for invalid in (float('nan'), float('inf'), -float('inf'), [], {}, True):
@@ -1129,6 +1147,28 @@ class SocketTests(unittest.TestCase):
         if credential:command+=['--credential-file',str(credential)]
         p=subprocess.run(command+list(args),cwd=ROOT,capture_output=True,text=True,timeout=10)
         return p.returncode,json.loads(p.stdout)
+
+    def test_cli_devices_list_claims_carry_task_label(self):
+        admin=(self.runtime/'operator.credential').read_text()
+        spec={'avd_name':'fixture','avd_path':'fixture','avd_identity':'fixture','sdk_root':'fixture'}
+        self.rpc('register',{'kind':'emulator','alias':'fixture','spec':spec},admin)
+        credential=self.root/'borrower.token'
+        code,out=self.cli('borrow','--kind','emulator','--borrower','b','--session','s',
+                          '--request-key','k','--owner-pid',str(os.getpid()),'--wait','3',
+                          '--task','menubar-smoke',credential=credential)
+        self.assertEqual(code,0,out)
+        lease=out['result']['lease']
+        for _ in range(60):
+            inventory=self.rpc('devices')['result']
+            if inventory['claims']:break
+            time.sleep(.1)
+        self.assertTrue(inventory['claims'],'no claim appeared')
+        for claim in inventory['claims']:
+            self.assertIn('task',claim)
+        by_device={c['device']:c['task'] for c in inventory['claims']}
+        self.assertEqual(by_device.get(lease['device']),'menubar-smoke')
+        shown=self.cli('lease','show',lease['id'],credential=credential)[1]['result']
+        self.assertEqual(shown['task'],'menubar-smoke')
 
     def test_cli_real_owner_exit_automatically_returns_emulator(self):
         admin=(self.runtime/'operator.credential').read_text()

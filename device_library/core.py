@@ -230,6 +230,22 @@ class Library:
         return [{**self.unpack(r), "attention": self._attention(r["id"])}
                 for r in self.db.execute("SELECT * FROM devices ORDER BY alias,id")]
 
+    def claims(self):
+        # Every claim carries the borrower task label of the active lease on
+        # the claimed device (from requests.body.task); "" when unlabeled,
+        # unclaimed by a device, or only reserved/reclaim claims exist.
+        return [{**dict(c), "task": self._device_task(c["device"])}
+                for c in self.db.execute("SELECT * FROM claims ORDER BY key")]
+
+    def _device_task(self, device):
+        if not device:
+            return ""
+        # occupied_device guarantees at most one non-closed lease per device.
+        r = self.db.execute("SELECT r.body FROM leases l JOIN requests r ON l.request=r.id "
+                            "WHERE l.device=? AND l.state!='closed'", (device,)).fetchone()
+        task = json.loads(r[0]).get("task") if r else None
+        return task if isinstance(task, str) else ""
+
     def _attention(self, device):
         l = self.db.execute("SELECT * FROM leases WHERE device=? AND state!='closed'", (device,)).fetchone()
         if not l:
@@ -1386,6 +1402,9 @@ class Library:
         if not row:
             raise Fault("lease_not_found")
         out = self.unpack(row)
+        body = self.db.execute("SELECT body FROM requests WHERE id=?", (row["request"],)).fetchone()
+        task = json.loads(body[0]).get("task") if body else None
+        out["task"] = task if isinstance(task, str) else ""
         out["recorded_state"] = row["state"]
         out["state"], out["reason"] = self._lease_validity(row)
         pending = self.db.execute("SELECT * FROM handoffs WHERE lease=? AND state!='completed'", (lease,)).fetchone()

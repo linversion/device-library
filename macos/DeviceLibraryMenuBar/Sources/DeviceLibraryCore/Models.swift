@@ -88,14 +88,41 @@ public struct Device: Decodable, Equatable, Identifiable {
     }
 }
 
+/// One coordinator claim from `device-library devices list`. `task` is
+/// the borrower purpose label recorded at borrow time, surfaced from the
+/// request body by the coordinator: "" when the loan carried no label,
+/// and absent entirely from older coordinators.
+public struct Claim: Decodable, Equatable {
+    public let key: String
+    public let device: String?
+    public let state: String?
+    public let task: String?
+}
+
+public extension Sequence where Element == Claim {
+    /// First non-empty borrower purpose label among claims on the device.
+    func task(forDevice id: String) -> String? {
+        first(where: { $0.device == id && !($0.task ?? "").isEmpty })?.task
+    }
+}
+
 /// Result payload of `device-library devices list`.
 public struct DevicesPayload: Decodable, Equatable {
     public let devices: [Device]
+    public let claims: [Claim]
     public let inventoryComplete: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case devices
+        case devices, claims
         case inventoryComplete = "inventory_complete"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        devices = try container.decode([Device].self, forKey: .devices)
+        // Older coordinators omit claims entirely; treat as "no labels".
+        claims = try container.decodeIfPresent([Claim].self, forKey: .claims) ?? []
+        inventoryComplete = try container.decodeIfPresent(Bool.self, forKey: .inventoryComplete)
     }
 }
 
@@ -155,6 +182,12 @@ public struct ReconcileResult: Decodable, Equatable {
 /// Combined read model for one refresh pass.
 public struct DeviceSnapshot: Equatable {
     public let devices: [Device]
+    public let claims: [Claim]
     public let inventoryComplete: Bool?
     public let doctor: Doctor?
+
+    /// The borrower purpose label (正在做啥) claimed for the device.
+    public func task(forDevice id: String) -> String? {
+        claims.task(forDevice: id)
+    }
 }

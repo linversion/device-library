@@ -132,7 +132,7 @@ class Server:
                         for d in lib.devices() if d["state"] != "retired"},
                     "support": "single host/user; direct actions require cooperative stop; live integration unverified"}
         if command == "devices":
-            return {"devices": lib.devices(), "claims": [dict(r) for r in lib.db.execute("SELECT * FROM claims")], "inventory_complete": lib.complete}
+            return {"devices": lib.devices(), "claims": lib.claims(), "inventory_complete": lib.complete}
         if command == "register":
             return lib.register(args["kind"], args["alias"], args["spec"])
         if command == "retire":

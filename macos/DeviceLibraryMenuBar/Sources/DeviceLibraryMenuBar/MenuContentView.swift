@@ -103,6 +103,7 @@ struct MenuContentView: View {
                     ForEach(model.visibleDevices) { device in
                         DeviceRow(
                             device: device,
+                            task: model.task(for: device),
                             anomalyDetail: model.anomalyDetail(for: device),
                             actionMessage: model.actionMessages[device.id],
                             isReconciling: model.reconcilingIDs.contains(device.id),
@@ -155,6 +156,7 @@ struct MenuContentView: View {
 
 private struct DeviceRow: View {
     let device: Device
+    let task: String?
     let anomalyDetail: String?
     let actionMessage: ActionMessage?
     let isReconciling: Bool
@@ -174,6 +176,9 @@ private struct DeviceRow: View {
                 Text(metaLine)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                Text("任务: \(DevicePresenter.taskLabel(task))")
+                    .font(.caption)
+                    .foregroundStyle(hasTask ? Color.secondary : Color.secondary.opacity(0.55))
                 if device.isAnomaly, let detail = anomalyDetail, !detail.isEmpty {
                     Text(detail)
                         .font(.caption)
@@ -206,6 +211,10 @@ private struct DeviceRow: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(device.isAnomaly ? Color.red.opacity(0.08) : Color.clear)
+    }
+
+    private var hasTask: Bool {
+        task.map { !$0.isEmpty } ?? false
     }
 
     private var statusBadge: some View {
