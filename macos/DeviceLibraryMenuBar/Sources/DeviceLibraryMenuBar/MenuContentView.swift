@@ -96,24 +96,24 @@ struct MenuContentView: View {
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(24)
             } else {
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(model.visibleDevices) { device in
-                            DeviceRow(
-                                device: device,
-                                anomalyDetail: model.anomalyDetail(for: device),
-                                actionMessage: model.actionMessages[device.id],
-                                isReconciling: model.reconcilingIDs.contains(device.id),
-                                canReconcile: model.operatorCredentialAvailable,
-                                onReconcile: { model.requestReconcile(device) }
-                            )
-                            if device.id != model.visibleDevices.last?.id {
-                                Divider().padding(.leading, 40)
-                            }
+                // No scroll container: every device is laid out in full so
+                // the menu panel grows with the device count instead of
+                // clipping content behind a fixed-height ScrollView.
+                VStack(spacing: 0) {
+                    ForEach(model.visibleDevices) { device in
+                        DeviceRow(
+                            device: device,
+                            anomalyDetail: model.anomalyDetail(for: device),
+                            actionMessage: model.actionMessages[device.id],
+                            isReconciling: model.reconcilingIDs.contains(device.id),
+                            canReconcile: model.operatorCredentialAvailable,
+                            onReconcile: { model.requestReconcile(device) }
+                        )
+                        if device.id != model.visibleDevices.last?.id {
+                            Divider().padding(.leading, 40)
                         }
                     }
                 }
-                .frame(maxHeight: 380)
             }
         }
     }
