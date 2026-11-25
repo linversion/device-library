@@ -25,7 +25,7 @@ struct MenuContentView: View {
         ) {
             if let device = model.reconcileCandidate {
                 Button("确认解除「\(device.alias)」的异常状态") {
-                    Task { await model.confirmReconcile() }
+                    Task { await model.confirmReconcile(device) }
                 }
                 Button("取消", role: .cancel) { model.reconcileCandidate = nil }
             }

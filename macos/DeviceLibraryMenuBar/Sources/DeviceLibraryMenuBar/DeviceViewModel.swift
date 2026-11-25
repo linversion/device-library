@@ -120,8 +120,12 @@ final class DeviceViewModel: ObservableObject {
         reconcileCandidate = device
     }
 
-    func confirmReconcile() async {
-        guard let device = reconcileCandidate else { return }
+    /// Run the reconcile for the device captured when the confirmation
+    /// dialog was presented. The device arrives by value: the dialog's
+    /// isPresented binding clears `reconcileCandidate` on dismissal, which
+    /// happens before the button's Task executes, so re-reading it here
+    /// would always find nil and silently skip the reconcile.
+    func confirmReconcile(_ device: Device) async {
         reconcileCandidate = nil
         guard !reconcilingIDs.contains(device.id) else { return }
         reconcilingIDs.insert(device.id)
