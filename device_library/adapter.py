@@ -31,6 +31,27 @@ class CredentialPolicyConflict(VerificationError):
                 "action_taken": False}
 
 
+class CommandFailure(ObservationError):
+    """A command exited nonzero; its process is known to have ended."""
+
+
+class CommandNotStarted(ObservationError):
+    """The host could not start the command process."""
+
+
+class CommandResultUnknown(ObservationError):
+    """The command outcome or child-process lifetime could not be established."""
+
+
+class StartOutcomeError(ObservationError):
+    """Start failure with explicit evidence about the launcher process."""
+
+    def __init__(self, message, *, executed, completed):
+        super().__init__(message)
+        self.launch_executed = executed
+        self.launch_completed = completed
+
+
 class AndroidAdapter:
     """Fail-closed discovery. Commands always address an explicit target.
 
@@ -38,6 +59,11 @@ class AndroidAdapter:
     does not exist. A complete host process observation is also required. Unknown
     process formats therefore block starts, rather than claiming spare capacity.
     """
+    supports_observation_timeout = True
+    supports_readiness_timeout = True
+    supports_launch_quiescence_timeout = True
+    START_TIMEOUT_SECONDS = 900
+
     def __init__(self, adb="adb", android="android", runner=None):
         self.adb, self.android = adb, android
         self.runner = runner or self._run
@@ -51,7 +77,7 @@ class AndroidAdapter:
             p = subprocess.Popen(args, stdout=output, stderr=output,
                                  text=True, start_new_session=True)
         except OSError as exc:
-            raise ObservationError("command result unknown: "+Path(args[0]).name) from exc
+            raise CommandNotStarted("command could not start: "+Path(args[0]).name) from exc
         try:
             out, _ = p.communicate(timeout=timeout)
         except subprocess.TimeoutExpired as exc:
@@ -63,26 +89,31 @@ class AndroidAdapter:
                 p.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 pass
-            raise ObservationError("command result unknown: "+Path(args[0]).name) from exc
+            raise CommandResultUnknown("command result unknown: "+Path(args[0]).name) from exc
         except (subprocess.SubprocessError, OSError) as exc:
-            raise ObservationError("command result unknown: "+Path(args[0]).name) from exc
+            raise CommandResultUnknown("command result unknown: "+Path(args[0]).name) from exc
         finally:
             for stream in (p.stdout, p.stderr):
                 if stream is not None:
                     stream.close()
         if p.returncode:
-            raise ObservationError("command failed: " + Path(args[0]).name)
+            raise CommandFailure("command failed: " + Path(args[0]).name)
         return out
+
+    def _command(self, args, *, timeout=90, deadline=None):
+        if deadline is not None:
+            timeout = min(timeout, max(0.01, deadline - time.monotonic()))
+        if self.runner == self._run:
+            return self._run(args, timeout=timeout)
+        return self.runner(args)
 
     def adb_target(self, serial, *args, timeout=90):
         if not serial or serial.startswith("-"):
             raise ObservationError("invalid explicit serial")
         command = [self.adb, "-s", serial, *args]
-        if self.runner == self._run:
-            return self._run(command, timeout=timeout)
-        return self.runner(command)
+        return self._command(command, timeout=timeout)
 
-    def observe(self, devices):
+    def observe(self, devices, timeout=None):
         """Two-level trust: global emulator capacity vs per-device identity.
 
         Returns capacity_trusted plus per-device errors instead of raising for
@@ -95,11 +126,17 @@ class AndroidAdapter:
         capacity trust. Raises only when the raw inventory itself cannot be
         parsed at all.
         """
-        raw = self.runner([self.adb, "devices", "-l"])
+        deadline = time.monotonic() + timeout if timeout is not None else None
+
+        def run(args):
+            return self._command(args, deadline=deadline)
+
+        raw = run([self.adb, "devices", "-l"])
         if not raw.startswith("List of devices attached"):
             raise ObservationError("unrecognized adb inventory")
         transports, emulators = {}, []
         capacity_errors = []
+        transport_errors = {}
         for line in raw.splitlines()[1:]:
             if not line.strip():
                 continue
@@ -115,15 +152,15 @@ class AndroidAdapter:
                 # emulator process does not exist; an unreadable emulator
                 # transport degrades global capacity trust, never one device.
                 if status != "device":
-                    capacity_errors.append("offline emulator identity unknown: " + serial)
+                    transport_errors[serial] = "offline emulator identity unknown: " + serial
                 else:
                     try:
-                        names = self.adb_target(serial, "emu", "avd", "name").splitlines()
+                        names = run([self.adb, "-s", serial, "emu", "avd", "name"]).splitlines()
                     except ObservationError as exc:
-                        capacity_errors.append(str(exc))
+                        transport_errors[serial] = str(exc)
                     else:
                         if not names or not names[0].strip() or names[0].strip() == "OK":
-                            capacity_errors.append("emulator AVD identity empty: " + serial)
+                            transport_errors[serial] = "emulator AVD identity empty: " + serial
                         else:
                             entry["avd"] = names[0].strip()
                             emulators.append(entry)
@@ -131,9 +168,8 @@ class AndroidAdapter:
         # Observe emulator processes, including instances invisible to adb.
         # Match the executable, not arbitrary arguments (agent prompts can
         # contain the word "emulator"). Fetch arguments only for real candidates.
-        ps = self.runner(["ps", "-axo", "pid=,comm="])
-        process_avds = []
-        process_details = {}
+        ps = run(["ps", "-axo", "pid=,comm="])
+        processes = []
         for line in ps.splitlines():
             if not line.strip():
                 continue
@@ -143,14 +179,95 @@ class AndroidAdapter:
                 break
             pid, executable = fields
             if re.fullmatch(r"qemu-system-[\w-]+|emulator", Path(executable).name):
-                details = self.runner(["ps", "eww", "-p", pid, "-o", "command="])
+                details = run(["ps", "eww", "-p", pid, "-o", "command="])
                 match = re.search(r"(?:-avd\s+|@)([\w. -]+?)(?=\s+(?:-|[A-Za-z_]\w*=)|$)", details)
                 if not match:
                     capacity_errors.append("emulator process identity uncertain: pid " + pid)
                     continue
                 name = match.group(1).strip()
-                process_avds.append(name)
-                process_details[name] = details
+                token = re.search(r"(?:^|\s)DEVICE_LIBRARY_LAUNCH_ID=([\w-]+)(?:\s|$)", details)
+                port = re.search(r"(?:^|\s)-port\s+(\d+)(?:\s|$)", details)
+                ports = re.search(r"(?:^|\s)-ports\s+(\d+)(?:,\d+)?(?:\s|$)", details)
+                processes.append({"pid": pid, "avd": name, "details": details,
+                                  "launch_id": token.group(1) if token else None,
+                                  "port": (port or ports).group(1) if (port or ports) else None})
+
+        def serial_port(serial):
+            match = re.fullmatch(r"emulator-(\d+)", serial or "")
+            return match.group(1) if match else None
+
+        def process_root_matches(process, spec):
+            root = str(Path(spec["avd_path"]).resolve().parent)
+            sdk = str(Path(spec["sdk_root"]).resolve())
+            return (bool(re.search(r"(?:^|\s)" + re.escape(sdk) + r"/emulator/(?:emulator|qemu/[^ ]+)", process["details"]))
+                    and bool(re.search(r"(?:^|\s)ANDROID_AVD_HOME=" + re.escape(root) + r"(?:\s|$)", process["details"])))
+
+        launch_observations = {}
+        booting_pids = set()
+        for d in (item for item in devices if item["kind"] == "emulator" and item.get("launch_token")):
+            spec = d["spec"]
+            named = [p for p in processes if p["avd"] == spec["avd_name"]]
+            tagged = [p for p in processes if p["launch_id"] == d["launch_token"]]
+            if len(tagged) > 1 or any(p["avd"] != spec["avd_name"] for p in tagged):
+                reason = "startup process identity is ambiguous"
+                capacity_errors.append(reason)
+                launch_observations[d["id"]] = {"trusted": False, "launch_state": "unknown", "reason": reason}
+                continue
+            if tagged:
+                process = tagged[0]
+                if len(named) != 1 or named[0]["pid"] != process["pid"]:
+                    reason = "duplicate or mismatched startup emulator process"
+                    capacity_errors.append(reason)
+                    launch_observations[d["id"]] = {"trusted": False, "launch_state": "unknown", "reason": reason}
+                    continue
+                if not process_root_matches(process, spec):
+                    reason = "startup emulator root cannot be proven"
+                    capacity_errors.append(reason)
+                    launch_observations[d["id"]] = {"trusted": False, "launch_state": "unknown", "reason": reason}
+                    continue
+                if not process["port"]:
+                    reason = "startup emulator console port cannot be proven"
+                    capacity_errors.append(reason)
+                    launch_observations[d["id"]] = {"trusted": False, "launch_state": "unknown", "reason": reason}
+                    continue
+                linked = [entry for serial, entry in transports.items()
+                          if serial_port(serial) == process["port"]]
+                if len(linked) > 1:
+                    reason = "startup emulator console port is ambiguous"
+                    capacity_errors.append(reason)
+                    launch_observations[d["id"]] = {"trusted": False, "launch_state": "unknown", "reason": reason}
+                    continue
+                entry = dict(linked[0]) if linked else {"online": False}
+                if linked:
+                    serial = entry["serial"]
+                    transport_error = transport_errors.pop(serial, None)
+                    if transport_error:
+                        # The exact process and console port prove which
+                        # temporarily unreadable/offline transport is booting.
+                        pass
+                    elif entry.get("online") and entry.get("avd") != spec["avd_name"]:
+                        reason = "startup emulator transport name disagrees with process"
+                        capacity_errors.append(reason)
+                        launch_observations[d["id"]] = {"trusted": False, "launch_state": "unknown", "reason": reason}
+                        continue
+                if not (linked and linked[0].get("online") and linked[0].get("avd") == spec["avd_name"]):
+                    booting_pids.add(process["pid"])
+                launch_observations[d["id"]] = {**entry, "trusted": True, "launch_state": "associated",
+                                                  "booting": process["pid"] in booting_pids}
+            elif named:
+                reason = "startup emulator process cannot be tied to this launch"
+                capacity_errors.append(reason)
+                launch_observations[d["id"]] = {"trusted": False, "launch_state": "unknown", "reason": reason}
+            elif any(entry.get("avd") == spec["avd_name"] for entry in transports.values()):
+                reason = "startup emulator transport has no attributable process"
+                capacity_errors.append(reason)
+                launch_observations[d["id"]] = {"trusted": False, "launch_state": "unknown", "reason": reason}
+            else:
+                launch_observations[d["id"]] = {"online": False, "trusted": True,
+                                                  "booting": False, "launch_state": "absent"}
+
+        capacity_errors.extend(transport_errors.values())
+        process_avds = [p["avd"] for p in processes if p["pid"] not in booting_pids]
         visible = [e["avd"] for e in emulators]
         # Attribute process/transport mismatches per AVD before any global
         # verdict. A registered AVD whose qemu process lives but whose adb
@@ -190,14 +307,20 @@ class AndroidAdapter:
                     # Launch and directory basenames need not match; the path and
                     # directory inode + config hash must still match registration.
                     self.validate_registration("emulator", spec)
+                    if d.get("launch_token"):
+                        entry = launch_observations.get(d["id"], {"trusted": False, "launch_state": "unknown"})
+                        if not entry.get("trusted"):
+                            raise ObservationError(entry.get("reason", "startup process identity unknown"))
+                        entry = dict(entry)
+                        entry["identity"] = spec["avd_identity"]
+                        result[d["id"]] = entry
+                        continue
                     hits = [e for e in emulators if e["avd"] == spec["avd_name"]]
                     if hits:
-                        details = process_details.get(spec["avd_name"], "")
-                        root = str(Path(spec["avd_path"]).resolve().parent)
-                        sdk = str(Path(spec["sdk_root"]).resolve())
+                        matching_processes = [p for p in processes if p["avd"] == spec["avd_name"]]
                         # Name is insufficient: verify actual process SDK executable and
                         # inherited AVD root. Unsupported ps formats fail closed.
-                        if not re.search(r"(?:^|\s)"+re.escape(sdk)+r"/emulator/(?:emulator|qemu/[^ ]+)", details) or not re.search(r"(?:^|\s)ANDROID_AVD_HOME="+re.escape(root)+r"(?:\s|$)", details):
+                        if len(matching_processes) != 1 or not process_root_matches(matching_processes[0], spec):
                             raise ObservationError("running AVD root cannot be proven")
                     if len(hits) > 1:
                         raise ObservationError("duplicate writable AVD instances")
@@ -248,30 +371,65 @@ class AndroidAdapter:
 
     def start(self, device):
         spec = device["spec"]
-        self.validate_registration("emulator", spec)
-        command = ["/usr/bin/env",
-                   "ANDROID_AVD_HOME="+str(Path(spec["avd_path"]).resolve().parent),
-                   self.android, "emulator", "start", spec["avd_name"]]
-        # Android CLI blocks until ready; cold boots need more than the default
-        # command timeout. Do not poll readiness or retry the launch here.
-        if self.runner == self._run:
-            # Discard output so inherited emulator descriptors cannot keep a
-            # capture pipe open after the CLI itself has finished.
-            self._run(command, timeout=900, capture_output=False)
-        else:
-            self.runner(command)
+        try:
+            self.validate_registration("emulator", spec)
+        except (ObservationError, OSError, ValueError) as exc:
+            raise StartOutcomeError(str(exc), executed=False, completed=True) from exc
+        command = ["/usr/bin/env", "ANDROID_AVD_HOME="+str(Path(spec["avd_path"]).resolve().parent),
+                   "ANDROID_HOME="+str(Path(spec["sdk_root"]).resolve()),
+                   "ANDROID_SDK_ROOT="+str(Path(spec["sdk_root"]).resolve())]
+        if device.get("launch_token"):
+            command.append("DEVICE_LIBRARY_LAUNCH_ID="+str(device["launch_token"]))
+        command.extend([self.android, "emulator", "start", spec["avd_name"]])
+        try:
+            # Android CLI waits for readiness. Keep the long timeout and avoid
+            # capturing emulator output through a pipe, which can block qemu.
+            if self.runner == self._run:
+                self._run(command, timeout=self.START_TIMEOUT_SECONDS, capture_output=False)
+            else:
+                self.runner(command)
+        except (ObservationError, OSError, ValueError) as exc:
+            if isinstance(exc, CommandNotStarted):
+                raise StartOutcomeError(str(exc), executed=False, completed=True) from exc
+            raise StartOutcomeError(str(exc), executed=True,
+                                    completed=isinstance(exc, CommandFailure)) from exc
+        return {"launch_completed": True}
+
+    def launch_quiescent(self, device, launch_token, timeout=None):
+        """Prove the completed launch left no descendant carrying its token."""
+        if not launch_token:
+            return False
+        command = ["ps", "eww", "-U", str(os.getuid()), "-o", "pid=,command="]
+        output = self._command(command, timeout=timeout or 90)
+        marker = re.compile(r"(?:^|\s)DEVICE_LIBRARY_LAUNCH_ID=" + re.escape(str(launch_token)) + r"(?:\s|$)")
+        for line in output.splitlines():
+            if not line.strip():
+                continue
+            fields = line.strip().split(maxsplit=1)
+            if len(fields) != 2 or not fields[0].isdigit():
+                raise ObservationError("host process inventory malformed during launch proof")
+            if marker.search(fields[1]):
+                return False
+        return True
 
     def stop(self, device, observation):
         self.runner([self.android, "emulator", "stop", observation["serial"]])
 
     def healthy(self, device, observation):
+        return self.ready(device, observation)
+
+    def ready(self, device, observation, timeout=None):
         if not observation.get("online"):
             return False
         serial = observation["serial"]
-        booted = self.adb_target(serial, "shell", "getprop", "sys.boot_completed").strip()
+        deadline = time.monotonic() + timeout if timeout is not None else None
+        remaining = max(0.01, deadline-time.monotonic()) if deadline is not None else 90
+        booted = self.adb_target(serial, "shell", "getprop", "sys.boot_completed",
+                                 timeout=remaining).strip()
         if booted != "1":
             return False
-        self.adb_target(serial, "shell", "dumpsys", "window", "windows")
+        remaining = max(0.01, deadline-time.monotonic()) if deadline is not None else 90
+        self.adb_target(serial, "shell", "dumpsys", "window", "windows", timeout=remaining)
         return True
 
     def layout(self, serial):
@@ -439,9 +597,13 @@ def avd_identity(path):
 
 class FakeAdapter:
     """Explicit sandbox fixture; cannot invoke a real device tool."""
+    supports_readiness_timeout = True
+    supports_launch_quiescence_timeout = True
+
     def __init__(self, fixture):
         self.path = Path(fixture)
         self.calls = []
+        self.launches = {}
 
     def read(self):
         return json.loads(self.path.read_text())
@@ -457,7 +619,17 @@ class FakeAdapter:
             if d["id"] in errors:
                 result[d["id"]] = {"trusted": False, "reason": errors[d["id"]]}
             else:
-                result[d["id"]] = f.get("devices", {}).get(d["id"], {"online": False})
+                entry = dict(f.get("devices", {}).get(d["id"], {"online": False}))
+                if d.get("launch_token"):
+                    if self.launches.get(d["id"]) == d["launch_token"] and entry.get("online"):
+                        entry["trusted"] = True
+                        entry["launch_state"] = "associated"
+                    elif not entry.get("online"):
+                        entry.update(trusted=True, booting=False, launch_state="absent")
+                    else:
+                        entry.update(trusted=False, launch_state="unknown",
+                                     reason="fixture process is not tied to this launch")
+                result[d["id"]] = entry
         return {"complete": capacity and not errors, "capacity_trusted": capacity,
                 "capacity_errors": [] if capacity else ["fixture capacity untrusted"],
                 "devices": result, "device_errors": errors,
@@ -468,11 +640,15 @@ class FakeAdapter:
         self.calls.append(("start" if running else "stop", device["id"]))
         if f.get("fail_" + ("start" if running else "stop")):
             raise ObservationError("fixture injected lifecycle failure")
+        if running and device.get("launch_token"):
+            self.launches[device["id"]] = device["launch_token"]
         serial = "emulator-" + device["id"][:6]
         f.setdefault("devices", {})[device["id"]] = {"online": running, "serial": serial, "transport": "1", "identity": device["spec"].get("avd_identity", device["id"])}
         f["instances"] = [e for e in f.get("instances", []) if e.get("device_id") != device["id"]]
         if running:
             f["instances"].append({"key": serial, "serial": serial, "device_id": device["id"]})
+        else:
+            self.launches.pop(device["id"], None)
         self.path.write_text(json.dumps(f))
 
     def validate_registration(self, kind, spec):
@@ -486,6 +662,12 @@ class FakeAdapter:
 
     def healthy(self, device, observation):
         return observation.get("online", False) and not self.read().get("unhealthy", False)
+
+    def ready(self, device, observation, timeout=None):
+        return self.healthy(device, observation)
+
+    def launch_quiescent(self, device, launch_token, timeout=None):
+        return self.launches.get(device["id"]) != launch_token
 
     def prepare(self, device, observation):
         return {"healthy": self.healthy(device, observation), "recoveries": []}

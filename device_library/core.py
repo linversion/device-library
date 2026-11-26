@@ -25,6 +25,9 @@ MAX_LEASE = 7200
 EMULATOR_RETENTION_SECONDS = 30 * 60
 DEFAULT_EMULATOR_CAPACITY = 3
 MAX_EMULATOR_CAPACITY = 64
+BOOT_OBSERVATION_SECONDS = 900
+BOOT_OBSERVATION_INTERVAL = 0.25
+BOOT_ABSENCE_GRACE_SECONDS = 15
 
 
 def _validated_capacity(value):
@@ -67,6 +70,9 @@ class Library:
         if capacity is not None:
             _validated_capacity(capacity)  # Fail before touching the ledger.
         self.adapter, self.clock, self.wall = adapter, clock, wall
+        self.boot_observation_seconds = BOOT_OBSERVATION_SECONDS
+        self.boot_observation_interval = BOOT_OBSERVATION_INTERVAL
+        self.boot_absence_grace_seconds = BOOT_ABSENCE_GRACE_SECONDS
         self._lock = threading.RLock()
         self._local = threading.local()
         self._revision = 0
@@ -403,7 +409,7 @@ class Library:
     def _topology(self):
         return tuple(tuple(row) for row in self.db.execute("SELECT id,kind,spec,state,fence,observation FROM devices ORDER BY id")), tuple(tuple(row) for row in self.db.execute("SELECT * FROM claims ORDER BY key")), tuple(tuple(row) for row in self.db.execute("SELECT id,state FROM operations WHERE state IN ('prepared','running') ORDER BY id"))
 
-    def reconcile(self):
+    def reconcile(self, *, timeout=None, include_observation=False):
         """Observation is never assumed complete following a failed command.
 
         Trust is two-level: global emulator capacity (adb/process agreement)
@@ -417,17 +423,28 @@ class Library:
         trust for unrelated work. Failure outcomes below still clear it.
         """
         try:
+            observation_deadline = time.monotonic() + timeout if timeout is not None else None
             # A state transaction committed during observation discards the
-            # snapshot; reobserve a bounded number of times so callers never
-            # act on a pre-change view. Trust flags keep governing meanwhile.
-            for _attempt in range(3):
+            # snapshot; reobserve so callers never act on a pre-change view.
+            # Calls with an explicit deadline keep retrying superseded reads
+            # until that budget is spent; unbounded callers retain the original
+            # three-attempt cap.
+            attempts = 0
+            while True:
+                if (attempts and observation_deadline is not None
+                        and time.monotonic() >= observation_deadline):
+                    return {"complete": False, "reason": "observation_superseded", "claims": self.count_claims()}
+                if observation_deadline is None and attempts >= 3:
+                    return {"complete": False, "reason": "observation_superseded", "claims": self.count_claims()}
+                attempts += 1
                 revision = self._topology()
-                observation = self.external(self._observe_gated, [d for d in self.devices() if d["state"] != "retired"])
+                observe_devices = [d for d in self._observation_devices() if d["state"] != "retired"]
+                remaining = (max(0.01, observation_deadline-time.monotonic())
+                             if observation_deadline is not None else None)
+                observation = self.external(self._observe_gated, observe_devices, remaining)
                 if revision == self._topology():
                     break
                 self.last_observation_error = "observation_superseded"
-            else:
-                return {"complete": False, "reason": "observation_superseded", "claims": self.count_claims()}
             capacity = observation.get("capacity_trusted", observation.get("complete") is True)
             device_errors = observation.get("device_errors", {})
             with self.tx():
@@ -473,15 +490,31 @@ class Library:
                         self.db.execute("UPDATE devices SET state='quarantined' WHERE id=? AND state NOT IN ('loaned','preparing','returning')", (device,))
                     if device and owned:
                         self.db.execute("DELETE FROM claims WHERE device=? AND key!=?", (device, key))
-                    self.db.execute("INSERT OR REPLACE INTO claims VALUES(?,?,?,NULL)", (key, device, "live" if owned else "foreign"))
+                    launch_device = next((d for d in observe_devices
+                                          if d["id"] == device and d.get("launch_token")), None)
+                    launch_observation = observation.get("devices", {}).get(device, {}) if device else {}
+                    launch_operation = (launch_device["launch_token"]
+                                        if launch_device and launch_observation.get("launch_state") == "associated"
+                                        else None)
+                    self.db.execute("INSERT OR REPLACE INTO claims VALUES(?,?,?,?)",
+                                    (key, device, "live" if owned else "foreign", launch_operation))
                 # Live/foreign observations may disappear; uncertain reservations never do automatically.
                 # With capacity untrusted the instance list itself is unusable,
                 # so existing claims are left untouched rather than re-derived.
                 for c in self.db.execute("SELECT * FROM claims").fetchall():
                     if capacity and c["key"] not in seen and c["state"] in ("live", "foreign"):
                         reclaim = self.db.execute("SELECT 1 FROM operations WHERE device=? AND kind='auto-reclaim' AND state IN ('running','waiting','unknown')", (c["device"],)).fetchone()
+                        prepare = self.db.execute("""SELECT 1 FROM operations o JOIN leases l ON l.id=o.lease
+                            WHERE o.id=? AND o.device=? AND o.kind='prepare' AND o.state='running'
+                            AND o.epoch=? AND o.fence=? AND l.state IN ('reserved','returning')""",
+                                                  (c["operation"], c["device"], self.epoch,
+                                                   self.device(c["device"])["fence"])).fetchone() if c["operation"] and c["device"] else None
                         if reclaim:
                             self.db.execute("UPDATE claims SET state='uncertain' WHERE key=?", (c["key"],))
+                        elif prepare:
+                            # Keep the prepare's one slot while a named boot
+                            # process briefly disappears between observations.
+                            continue
                         else:
                             self.db.execute("DELETE FROM claims WHERE key=?", (c["key"],))
                 for d in self.devices():
@@ -574,15 +607,34 @@ class Library:
                     self.event("observation_unknown", payload={"reason": self.last_observation_error})
             self._observation_unknown = True
             return {"complete": False, "reason": "observation_unknown", "claims": self.count_claims()}
-        return {"complete": self.complete, "capacity_trusted": self.capacity_trusted,
-                "isolated_devices": dict(self._isolated_devices),
-                "claims": self.count_claims(), "over_capacity": self.count_claims() > self.capacity}
+        result = {"complete": self.complete, "capacity_trusted": self.capacity_trusted,
+                  "isolated_devices": dict(self._isolated_devices),
+                  "claims": self.count_claims(), "over_capacity": self.count_claims() > self.capacity}
+        if include_observation:
+            result["_observation"] = observation
+        return result
 
-    def _observe_gated(self, devices):
+    def _observation_devices(self):
+        """Attach a launch token only to the prepare operation that owns the fence."""
+        devices = self.devices()
+        for d in devices:
+            if d["kind"] != "emulator" or d["state"] == "retired":
+                continue
+            row = self.db.execute("""SELECT o.id,l.state AS lease_state FROM operations o
+                JOIN leases l ON l.id=o.lease WHERE o.device=? AND o.kind='prepare'
+                AND o.state='running' AND o.epoch=? AND o.fence=?
+                ORDER BY o.created DESC LIMIT 1""", (d["id"], self.epoch, d["fence"])).fetchone()
+            if row and row["lease_state"] in ("reserved", "returning"):
+                d["launch_token"] = row["id"]
+        return devices
+
+    def _observe_gated(self, devices, timeout=None):
         # One observation at a time, with the state lock released (external).
         # Concurrent executor jobs therefore never interleave inventory reads;
         # the second observer simply gets a newer snapshot.
         with self._observe_gate:
+            if timeout is not None and getattr(self.adapter, "supports_observation_timeout", False):
+                return self.adapter.observe(devices, timeout=timeout)
             return self.adapter.observe(devices)
 
     def _start_gated(self, device):
@@ -681,8 +733,8 @@ class Library:
             # owns lifecycle status. Never interpret an old 'preparing' as a wait.
             view = out["lease"]
             out["state"] = "preparing" if view["state"] == "reserved" else view["state"]
-            if view["state"] == "closed" and row["state"] == "expired":
-                out["state"] = "expired"  # Preserve the terminal queue outcome.
+            if view["state"] == "closed" and row["state"] in ("expired", "failed"):
+                out["state"] = row["state"]  # Preserve terminal queue outcomes.
             for key in ("selector", "usable", "reason", "remedy", "attention"):
                 out[key] = view.get(key)
             if row["state"] == "failed":
@@ -1233,7 +1285,7 @@ class Library:
         if not op:
             return  # Already executed, superseded, or fenced by a restart.
         try:
-            inventory = self.reconcile()
+            inventory = self.reconcile(timeout=90)
             l, d = self._reclaim_current(op)
             if not inventory["complete"]:
                 # The destructive gate uses this call's applied observation,
@@ -1287,6 +1339,166 @@ class Library:
         self.event("operation_prepared", device=d["id"], lease=l["id"] if l else None, operation=op, payload={"kind": kind})
         return op
 
+    @staticmethod
+    def _launch_registration(spec):
+        return {key: spec.get(key) for key in ("avd_name", "avd_path", "avd_identity", "sdk_root")}
+
+    def _prepare_authority(self, op, lease, device, request, epoch, fence, registration):
+        with self.locked():
+            own = self.db.execute("SELECT * FROM operations WHERE id=?", (op,)).fetchone()
+            current = self.db.execute("SELECT * FROM leases WHERE id=?", (lease,)).fetchone()
+            request_row = self.db.execute("SELECT state FROM requests WHERE id=?", (request,)).fetchone()
+            d = self.device(device)
+            if (not own or not current or not request_row or own["kind"] != "prepare"
+                    or own["device"] != device or own["lease"] != lease
+                    or own["epoch"] != epoch or epoch != self.epoch
+                    or own["fence"] != fence or current["epoch"] != epoch
+                    or current["fence"] != fence or d["fence"] != fence
+                    or self._launch_registration(d["spec"]) != registration):
+                return "stale"
+            if current["state"] == "returning" or d["state"] == "returning":
+                return "returning"
+            if (own["state"] != "running" or current["state"] != "reserved"
+                    or d["state"] != "preparing" or request_row["state"] != "preparing"):
+                return "stale"
+            return "active"
+
+    def _record_launch_outcome(self, op, state, *, executed=None, completed=None, reason=None):
+        with self.tx():
+            row = self.db.execute("SELECT result FROM operations WHERE id=?", (op,)).fetchone()
+            if not row:
+                return
+            result = json.loads(row["result"] or "{}")
+            launch = result.setdefault("launch", {})
+            launch["state"] = state
+            if executed is not None:
+                launch["executed"] = executed
+            if completed is not None:
+                launch["completed"] = completed
+            if reason:
+                launch["reason"] = reason[:500]
+            self.db.execute("UPDATE operations SET result=? WHERE id=?", (json.dumps(result), op))
+
+    def _wait_for_launch_ready(self, op, lease, device, request, epoch, fence, registration,
+                               launch_returned_at, start_completed):
+        deadline = time.monotonic() + self.boot_observation_seconds
+        last_reason = "emulator readiness timeout"
+        while True:
+            authority = self._prepare_authority(op, lease, device, request, epoch, fence, registration)
+            if authority != "active":
+                return authority, None, last_reason
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "timeout", None, last_reason
+            inventory = self.reconcile(timeout=remaining, include_observation=True)
+            observation = inventory.get("_observation")
+            authority = self._prepare_authority(op, lease, device, request, epoch, fence, registration)
+            if authority != "active":
+                return authority, None, last_reason
+            current = observation.get("devices", {}).get(device) if observation else None
+            if (not start_completed and current
+                    and current.get("launch_state") == "absent"):
+                return "unproven", None, "start outcome unknown; child process may remain"
+            if inventory.get("capacity_trusted") and current and current.get("launch_state") == "associated":
+                d = self.device(device)
+                if current.get("online"):
+                    probe = getattr(self.adapter, "ready", None) or self.adapter.healthy
+                    try:
+                        if getattr(self.adapter, "supports_readiness_timeout", False):
+                            ready = self.external(probe, d, current,
+                                                  max(0.01, deadline-time.monotonic()))
+                        else:
+                            ready = self.external(probe, d, current)
+                    except (ObservationError, OSError, ValueError) as exc:
+                        last_reason = str(exc) or type(exc).__name__
+                        ready = False
+                    if ready:
+                        authority = self._prepare_authority(op, lease, device, request,
+                                                           epoch, fence, registration)
+                        return ("ready", current, None) if authority == "active" else (authority, None, last_reason)
+            elif (inventory.get("capacity_trusted") and current
+                  and current.get("launch_state") == "absent" and start_completed
+                  and time.monotonic()-launch_returned_at >= self.boot_absence_grace_seconds):
+                return "timeout", None, "startup ended without a target emulator"
+            elif current and current.get("launch_state") == "unknown":
+                last_reason = current.get("reason", "startup process identity unknown")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "timeout", None, last_reason
+            time.sleep(min(self.boot_observation_interval, remaining))
+
+    def _confirm_start_absent(self, op, lease, device, request, epoch, fence, registration, *,
+                              start_completed, reason):
+        if not start_completed:
+            return False
+        for sample in range(2):
+            if self._prepare_authority(op, lease, device, request, epoch, fence, registration) != "active":
+                return False
+            inventory = self.reconcile(timeout=5, include_observation=True)
+            observation = inventory.get("_observation")
+            if not inventory.get("capacity_trusted") or not observation:
+                return False
+            target = observation.get("devices", {}).get(device, {})
+            d = self.device(device)
+            if (target.get("launch_state") != "absent" or target.get("online")
+                    or d["spec"].get("avd_name") in {i.get("avd") for i in observation.get("instances", [])}
+                    or d["id"] in observation.get("device_errors", {})):
+                return False
+            quiescence_probe = getattr(self.adapter, "launch_quiescent", None)
+            if quiescence_probe is None:
+                return False
+            try:
+                if getattr(self.adapter, "supports_launch_quiescence_timeout", False):
+                    quiescent = self.external(quiescence_probe, d, op, 5)
+                else:
+                    quiescent = self.external(quiescence_probe, d, op)
+            except (ObservationError, OSError, ValueError):
+                return False
+            if not quiescent:
+                return False
+            if sample == 0:
+                time.sleep(min(0.25, self.boot_observation_interval))
+        with self.locked():
+            with self.tx():
+                own = self.db.execute("SELECT * FROM operations WHERE id=?", (op,)).fetchone()
+                current = self.db.execute("SELECT * FROM leases WHERE id=?", (lease,)).fetchone()
+                request_row = self.db.execute("SELECT state FROM requests WHERE id=?", (request,)).fetchone()
+                d = self.device(device)
+                if (not own or not current or not request_row or own["kind"] != "prepare"
+                        or own["device"] != device or own["lease"] != lease
+                        or own["state"] != "running" or own["epoch"] != self.epoch
+                        or own["epoch"] != epoch or current["epoch"] != epoch
+                        or own["fence"] != fence or current["fence"] != fence
+                        or d["fence"] != fence or current["state"] != "reserved"
+                        or d["state"] != "preparing" or request_row["state"] != "preparing"
+                        or self._launch_registration(d["spec"]) != registration
+                        or not self.capacity_trusted):
+                    return False
+                claims = self.db.execute("SELECT * FROM claims WHERE device=?", (device,)).fetchall()
+                if (len(claims) != 1 or
+                        not (claims[0]["key"] == "reservation:"+op or claims[0]["operation"] == op)):
+                    return False
+                if self.db.execute("SELECT 1 FROM leases WHERE device=? AND state!='closed' AND id!=?",
+                                   (device, lease)).fetchone():
+                    return False
+                if self.db.execute("""SELECT 1 FROM operations WHERE device=? AND id!=?
+                    AND state IN ('prepared','running','waiting','unknown')""", (device, op)).fetchone():
+                    return False
+                result = {"reason": reason[:500], "startup_ended": True,
+                          "inventory_trusted": True, "target_absent": True}
+                self.db.execute("UPDATE operations SET state='failed',result=? WHERE id=?",
+                                (json.dumps(result), op))
+                self.db.execute("UPDATE requests SET state='failed' WHERE id=?", (request,))
+                self.db.execute("UPDATE leases SET state='closed',reason='preparation_failed',closed_at=? WHERE id=?",
+                                (self.wall(), lease))
+                self.db.execute("UPDATE devices SET state='available',fence=fence+1 WHERE id=? AND fence=?",
+                                (device, fence))
+                self.db.execute("DELETE FROM claims WHERE device=? AND (key=? OR operation=?)",
+                                (device, "reservation:"+op, op))
+                self.event("prepare_failed_released", device=device, lease=lease,
+                           request=request, operation=op, payload=result)
+                return True
+
     def _allocate(self, r, d):
         # Snapshot rows from FIFO scan are only hints; authority is checked under
         # the state lock immediately before the reservation transaction.
@@ -1318,15 +1530,62 @@ class Library:
             self.db.execute("UPDATE operations SET state='running' WHERE id=?", (op,))
             if needs_start:
                 self.db.execute("INSERT INTO claims VALUES(?,?,?,?)", ("reservation:"+op, d["id"], "reserved", op))
+                registration = self._launch_registration(d["spec"])
+                self.db.execute("UPDATE operations SET result=? WHERE id=?",
+                                (json.dumps({"launch": {"id": op, "state": "reserved",
+                                                       "registration": registration}}), op))
+                epoch, fence = self.epoch, d["fence"]
         try:
             if needs_start:
-                self.external(self._start_gated, d)
-            inventory = self.reconcile()
-            d = self.device(d["id"])
-            if d["id"] in self._isolated_devices:
-                raise ObservationError("preparation observation untrusted")
-            if needs_start and not inventory.get("capacity_trusted"):
-                raise ObservationError("preparation inventory unknown")
+                d["launch_token"] = op
+                start_completed = False
+                start_error = None
+                try:
+                    self.external(self._start_gated, d)
+                except (ObservationError, OSError, ValueError) as exc:
+                    start_completed = bool(getattr(exc, "launch_completed", False))
+                    start_error = str(exc) or type(exc).__name__
+                    self._record_launch_outcome(op, "failed", executed=getattr(exc, "launch_executed", None),
+                                                completed=start_completed, reason=start_error)
+                else:
+                    start_completed = True
+                    self._record_launch_outcome(op, "returned", executed=True, completed=True)
+                launch_returned_at = time.monotonic()
+                status, launch_observation, wait_reason = self.external(
+                    self._wait_for_launch_ready, op, lid, d["id"], r["id"], epoch,
+                    fence, registration, launch_returned_at, start_completed)
+                # The wait ran without the state lock. Re-read its authority
+                # after external() reacquires the lock before acting on the
+                # readiness result or handing cleanup to a return.
+                authority = self._prepare_authority(op, lid, d["id"], r["id"], epoch,
+                                                    fence, registration)
+                if authority != "active":
+                    status = authority
+                if status == "returning":
+                    self.fail_operation(op, lid, d["id"], "preparation superseded by return", ended=True)
+                    return
+                if status != "ready":
+                    reason = start_error or wait_reason or "emulator readiness timeout"
+                    if status == "timeout" and self._confirm_start_absent(
+                            op, lid, d["id"], r["id"], epoch, fence, registration,
+                            start_completed=start_completed, reason=reason):
+                        return
+                    if self._prepare_authority(op, lid, d["id"], r["id"], epoch, fence,
+                                               registration) == "returning":
+                        self.fail_operation(op, lid, d["id"], "preparation superseded by return", ended=True)
+                        return
+                    self.fail_operation(op, lid, d["id"], reason, ended=False, return_owner=True)
+                    return
+                d = self.device(d["id"])
+                if d["id"] in self._isolated_devices or not self.capacity_trusted:
+                    self.fail_operation(op, lid, d["id"], "preparation observation untrusted",
+                                        ended=False, return_owner=True)
+                    return
+            else:
+                inventory = self.reconcile()
+                d = self.device(d["id"])
+                if d["id"] in self._isolated_devices:
+                    raise ObservationError("preparation observation untrusted")
             prepared = self.external(self.adapter.prepare, d, d["observation"])
             if not prepared.get("healthy"):
                 raise ObservationError("preparation health unknown")
@@ -1350,9 +1609,10 @@ class Library:
                                 terminal_failure=exc.result())
         except (ObservationError, OSError, ValueError) as exc:
             self.fail_operation(op, lid, d["id"], str(exc) if isinstance(exc, ObservationError) else type(exc).__name__,
-                                ended=isinstance(exc, VerificationError))
+                                ended=isinstance(exc, VerificationError), return_owner=True)
 
-    def fail_operation(self, op, lease, device, reason, *, ended=False, terminal_failure=None):
+    def fail_operation(self, op, lease, device, reason, *, ended=False,
+                       terminal_failure=None, return_owner=False):
         with self.tx():
             own = self.db.execute("SELECT * FROM operations WHERE id=?", (op,)).fetchone()
             current = self.db.execute("SELECT * FROM leases WHERE id=?", (lease,)).fetchone()
@@ -1377,6 +1637,13 @@ class Library:
                 return
             self.db.execute("UPDATE operations SET state=?,result=? WHERE id=?",
                             ("failed" if ended else "unknown", json.dumps({"reason": reason}), op))
+            if return_owner and current["state"] == "returning":
+                self.db.execute("UPDATE operations SET state='failed',result=? WHERE id=?",
+                                (json.dumps({"reason": reason, "prepare_ended": True,
+                                             "delegated_to_return": True}), op))
+                self.event("operation_failed", device=device, lease=lease, operation=op,
+                           payload={"reason": reason, "delegated_to_return": True})
+                return
             if ended and current["state"] == "returning":
                 # The waiting return can now verify health/exit itself. Retain its
                 # fence and the borrower's existing stopped acknowledgement.

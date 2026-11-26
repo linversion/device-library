@@ -51,6 +51,7 @@ class EmulatorStartTimeoutTests(unittest.TestCase):
         self.assertEqual(captured['stderr'], subprocess.DEVNULL)
         self.assertEqual(captured['args'], [
             '/usr/bin/env', 'ANDROID_AVD_HOME=' + str(self.root),
+            'ANDROID_HOME=/sdk', 'ANDROID_SDK_ROOT=/sdk',
             'android', 'emulator', 'start', 'Test'])
 
     def test_start_returns_only_after_cli_finishes(self):

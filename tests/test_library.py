@@ -20,6 +20,40 @@ from device_library.server import call, Server, restore
 ROOT = Path(__file__).resolve().parents[1]
 
 
+class ReadinessAdapter(FakeAdapter):
+    def __init__(self, fixture, readings=(), *, no_residue_first=False, block_ready=None,
+                 lingering_launch=False):
+        super().__init__(fixture)
+        self.readings = list(readings)
+        self.no_residue_first = no_residue_first
+        self.start_count = 0
+        self.ready_count = 0
+        self.prepare_count = 0
+        self.block_ready = block_ready
+        self.lingering_launch = lingering_launch
+
+    def start(self, device):
+        self.start_count += 1
+        if self.no_residue_first and self.start_count == 1:
+            self.calls.append(("start", device["id"]))
+            return {"launch_completed": True}
+        return super().start(device)
+
+    def ready(self, device, observation, timeout=None):
+        self.ready_count += 1
+        if self.block_ready:
+            self.block_ready[0].set()
+            self.block_ready[1].wait(5)
+        return self.readings.pop(0) if self.readings else self.healthy(device, observation)
+
+    def prepare(self, device, observation):
+        self.prepare_count += 1
+        return super().prepare(device, observation)
+
+    def launch_quiescent(self, device, launch_token, timeout=None):
+        return not self.lingering_launch and super().launch_quiescent(device, launch_token, timeout)
+
+
 class CoreTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -196,6 +230,145 @@ class CoreTests(unittest.TestCase):
             self.lib.borrow('borrower','session','k',{'kind':'emulator'},'other'*8)
         self.assertNotIn(self.token,json.dumps(self.lib.history()))
         self.assertEqual(len([c for c in self.adapter.calls if c[0]=='start']),1)
+
+    def test_cold_start_waits_for_readiness_and_same_request_starts_once(self):
+        self.emulator()
+        adapter = ReadinessAdapter(self.fixture, [False, False, True])
+        self.lib.adapter = adapter
+        request = self.lib.borrow('borrower', 'session', 'wait-ready', {'kind':'emulator'}, self.token)
+        self.lib.tick()
+        active = self.lib.request(request['id'])
+        self.assertEqual(active['state'], 'active')
+        self.assertEqual(adapter.start_count, 1)
+        self.assertEqual(adapter.ready_count, 3)
+        self.assertEqual(adapter.prepare_count, 1)
+        self.assertEqual(self.lib.count_claims(), 1)
+        retry = self.lib.borrow('borrower', 'session', 'wait-ready', {'kind':'emulator'}, self.token)
+        self.assertEqual(retry['lease']['id'], active['lease']['id'])
+        self.assertEqual(adapter.start_count, 1)
+
+    def test_proven_empty_start_closes_lease_and_releases_claim_atomically(self):
+        self.emulator()
+        adapter = ReadinessAdapter(self.fixture, no_residue_first=True)
+        self.lib.adapter = adapter
+        self.lib.boot_observation_seconds = 0.05
+        self.lib.boot_absence_grace_seconds = 0
+        self.lib.boot_observation_interval = 0.001
+        request = self.lib.borrow('borrower', 'session', 'empty-start', {'kind':'emulator'}, self.token)
+        self.lib.tick()
+        failed = self.lib.request(request['id'])
+        self.assertEqual(failed['state'], 'failed')
+        self.assertEqual(failed['lease']['state'], 'closed')
+        self.assertEqual(self.lib.db.execute('SELECT state FROM operations WHERE lease=?',
+                                             (failed['lease']['id'],)).fetchone()[0], 'failed')
+        self.assertEqual(self.lib.device(failed['lease']['device'])['state'], 'available')
+        self.assertEqual(self.lib.count_claims(), 0)
+        retry = self.lib.borrow('borrower', 'session', 'empty-start', {'kind':'emulator'}, self.token)
+        self.assertEqual(retry['state'], 'failed')
+        self.assertEqual(adapter.start_count, 1)
+        independent = self.lib.borrow('borrower', 'session', 'independent', {'kind':'emulator'}, self.token)
+        self.lib.tick()
+        self.assertEqual(self.lib.request(independent['id'])['state'], 'active')
+        self.assertEqual(adapter.start_count, 2)
+
+    def test_live_unready_start_keeps_its_slot_quarantined(self):
+        self.emulator()
+        adapter = ReadinessAdapter(self.fixture, [False] * 100)
+        self.lib.adapter = adapter
+        self.lib.boot_observation_seconds = 0.02
+        self.lib.boot_observation_interval = 0.001
+        request = self.lib.borrow('borrower', 'session', 'live-unready', {'kind':'emulator'}, self.token)
+        self.lib.tick()
+        failed = self.lib.request(request['id'])
+        self.assertEqual(failed['lease']['state'], 'revoked')
+        self.assertEqual(self.lib.db.execute('SELECT state FROM claims').fetchone()[0], 'uncertain')
+        self.assertEqual(self.lib.count_claims(), 1)
+        self.assertEqual(adapter.start_count, 1)
+        self.assertTrue(adapter.read()['devices'][self.lib.devices()[0]['id']]['online'])
+
+    def test_completed_launcher_with_possible_child_keeps_its_slot(self):
+        self.emulator()
+        adapter = ReadinessAdapter(self.fixture, no_residue_first=True, lingering_launch=True)
+        self.lib.adapter = adapter
+        self.lib.boot_observation_seconds = 0.02
+        self.lib.boot_absence_grace_seconds = 0
+        self.lib.boot_observation_interval = 0.001
+        request = self.lib.borrow('borrower', 'session', 'lingering-child', {'kind':'emulator'}, self.token)
+        self.lib.tick()
+        unresolved = self.lib.request(request['id'])
+        self.assertEqual(unresolved['lease']['state'], 'revoked')
+        self.assertEqual(self.lib.db.execute('SELECT state FROM claims').fetchone()[0], 'uncertain')
+        self.assertEqual(self.lib.count_claims(), 1)
+        self.assertEqual(adapter.start_count, 1)
+
+    def test_return_during_readiness_wait_suppresses_grant_and_keeps_return_owner(self):
+        self.emulator()
+        entered, release = threading.Event(), threading.Event()
+        adapter = ReadinessAdapter(self.fixture, block_ready=(entered, release))
+        self.lib.adapter = adapter
+        request = self.lib.borrow('borrower', 'session', 'cancel-wait', {'kind':'emulator'}, self.token)
+        worker = threading.Thread(target=self.lib.tick)
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(3))
+            preparing = self.lib.request(request['id'])
+            lease_id = preparing['lease']['id']
+            self.assertEqual(self.lib.count_claims(), 1)
+            handoff = self.lib.cancel(request['id'], self.token)
+            self.assertEqual(self.lib.lease(lease_id)['state'], 'returning')
+            release.set()
+            worker.join(5)
+            self.assertFalse(worker.is_alive())
+            current = self.lib.request(request['id'])
+            self.assertEqual(current['state'], 'returning')
+            self.assertNotEqual(current['lease']['state'], 'active')
+            self.assertEqual(self.lib.db.execute("SELECT state FROM operations WHERE kind='prepare' AND lease=?",
+                                                 (lease_id,)).fetchone()[0], 'failed')
+            self.assertEqual(self.lib.acknowledge(handoff['id'], self.token, 'stopped')['state'], 'closed')
+        finally:
+            release.set()
+            worker.join(5)
+
+    def test_return_wins_race_with_proven_absence_failure(self):
+        self.emulator()
+        adapter = ReadinessAdapter(self.fixture, no_residue_first=True)
+        self.lib.adapter = adapter
+        self.lib.boot_observation_seconds = 0.05
+        self.lib.boot_absence_grace_seconds = 0
+        self.lib.boot_observation_interval = 0.001
+        request = self.lib.borrow('borrower', 'session', 'return-absence-race', {'kind':'emulator'}, self.token)
+        original_confirm = self.lib._confirm_start_absent
+        original_authority = self.lib._prepare_authority
+        authority_calls = 0
+        handoffs = []
+
+        def block_release(*args, **kwargs):
+            with self.lib.tx():
+                self.lib.db.execute("INSERT INTO claims VALUES(?,?,?,NULL)",
+                                    ('temporary-uncertain-occupancy', args[2], 'uncertain'))
+            result = original_confirm(*args, **kwargs)
+            with self.lib.tx():
+                self.lib.db.execute("DELETE FROM claims WHERE key='temporary-uncertain-occupancy'")
+            return result
+
+        def return_after_release_check(*args, **kwargs):
+            nonlocal authority_calls
+            state = original_authority(*args, **kwargs)
+            authority_calls += 1
+            if authority_calls == 5 and state == 'active':
+                handoffs.append(self.lib.cancel(request['id'], self.token))
+            return state
+
+        self.lib._confirm_start_absent = block_release
+        self.lib._prepare_authority = return_after_release_check
+        self.lib.tick()
+        current = self.lib.request(request['id'])
+        self.assertEqual(current['state'], 'returning')
+        self.assertEqual(current['lease']['state'], 'returning')
+        self.assertEqual(self.lib.db.execute("SELECT state FROM operations WHERE kind='prepare' AND lease=?",
+                                             (current['lease']['id'],)).fetchone()[0], 'failed')
+        self.assertEqual(len(handoffs), 1)
+        self.assertEqual(self.lib.acknowledge(handoffs[0]['id'], self.token, 'stopped')['state'], 'closed')
 
     def test_expiry_stops_emulator_and_closes_without_borrower_attestation(self):
         d=self.emulator();a=self.borrow(task='abandoned-test');lid=a['lease']['id']
@@ -1036,8 +1209,13 @@ class AdapterTests(unittest.TestCase):
 
     def test_timeout_is_unknown_and_empty_avd_rejected(self):
         from unittest.mock import patch
-        with patch('device_library.adapter.subprocess.run', side_effect=subprocess.TimeoutExpired(['fake-adb'],90)):
-            with self.assertRaisesRegex(ObservationError,'unknown'):AndroidAdapter._run(['fake-adb'])
+        with patch('device_library.adapter.subprocess.Popen') as spawn, \
+                patch('device_library.adapter.os.killpg') as kill:
+            spawn.return_value.pid = 123
+            spawn.return_value.communicate.side_effect = subprocess.TimeoutExpired(['fake-adb'], 90)
+            with self.assertRaisesRegex(ObservationError, 'unknown'):
+                AndroidAdapter._run(['fake-adb'])
+        kill.assert_called_once()
         def runner(args):
             if args==['adb','devices','-l']:return 'List of devices attached\nemulator-5554 device transport_id:1\n'
             return ''
@@ -1054,7 +1232,9 @@ class AdapterTests(unittest.TestCase):
             (avd.parent/'Test.ini').write_text(f'path={avd}\n')
             a.start({'spec':{'avd_name':'Test','avd_path':str(avd),'avd_identity':avd_identity(avd),'sdk_root':'/fixture/sdk'}})
             # Android CLI owns launch settings; registration binds its roots.
-            self.assertEqual(calls[0],['/usr/bin/env','ANDROID_AVD_HOME='+str(avd.parent),'android','emulator','start','Test'])
+            self.assertEqual(calls[0], ['/usr/bin/env', 'ANDROID_AVD_HOME='+str(avd.parent),
+                                         'ANDROID_HOME=/fixture/sdk', 'ANDROID_SDK_ROOT=/fixture/sdk',
+                                         'android', 'emulator', 'start', 'Test'])
 
     def test_inventory_process_transport_mismatch_is_unknown(self):
         def runner(args):

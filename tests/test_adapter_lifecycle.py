@@ -18,6 +18,12 @@ class AdapterLifecycleTests(unittest.TestCase):
         (self.avd / 'config.ini').write_text('AvdId=Test\n')
         (self.root / 'Test.ini').write_text(f'path={self.avd}\n')
         self.running = False
+        self.launch_token = None
+        self.boot_sequence = []
+        self.boot_sequence_index = 0
+        self.boot_stage = None
+        self.boot_values = []
+        self.window_failures = 0
         self.launch_name = 'Test'
         self.delayed_stop = False
         self.calls = []
@@ -41,6 +47,9 @@ class AdapterLifecycleTests(unittest.TestCase):
         self.calls.append(args)
         if args[0] == '/usr/bin/env':
             self.running = True
+            self.launch_token = next((item.split('=', 1)[1] for item in args
+                                      if item.startswith('DEVICE_LIBRARY_LAUNCH_ID=')), None)
+            self.boot_sequence_index = 0
             return 'Emulator started successfully\n'
         if args == ['android', 'emulator', 'stop', 'emulator-5554']:
             if not self.delayed_stop:
@@ -49,16 +58,25 @@ class AdapterLifecycleTests(unittest.TestCase):
         if args == ['adb', '-s', 'emulator-5554', 'emu', 'avd', 'snapshot', 'save', 'default']:
             return 'OK\n'
         if args == ['adb', 'devices', '-l']:
+            if self.boot_sequence and self.running:
+                self.boot_stage = self.boot_sequence[min(self.boot_sequence_index,
+                                                         len(self.boot_sequence) - 1)]
+                self.boot_sequence_index += 1
+                if self.boot_stage == 'offline':
+                    return 'List of devices attached\nemulator-5554 offline transport_id:1\n'
             return 'List of devices attached\n' + (
                 'emulator-5554 device transport_id:1\n' if self.running else '')
         if args == ['adb', '-s', 'emulator-5554', 'emu', 'avd', 'name']:
+            if self.boot_stage == 'unnamed':
+                return '\n'
             return self.launch_name + '\nOK\n'
         if args == ['ps', '-axo', 'pid=,command=']:
             return '123 /sdk/emulator/emulator -avd Test' if self.running else ''
         if args == ['ps', '-axo', 'pid=,comm=']:
             return '123 /sdk/emulator/emulator' if self.running else ''
         if args == ['ps', 'eww', '-p', '123', '-o', 'command=']:
-            return f'/sdk/emulator/emulator -avd {self.launch_name} ANDROID_AVD_HOME={self.root}'
+            token = f' DEVICE_LIBRARY_LAUNCH_ID={self.launch_token}' if self.launch_token else ''
+            return f'/sdk/emulator/emulator -avd {self.launch_name} -port 5554 ANDROID_AVD_HOME={self.root}{token}'
         if args[:5] == ['android', 'layout', '--device', 'emulator-5554', '--full']:
             if '--output' in args:
                 if self.missing_layouts:
@@ -68,8 +86,13 @@ class AdapterLifecycleTests(unittest.TestCase):
                 return self.layout_stdout
             return self.layout_stdout + self.layout
         if args == ['adb', '-s', 'emulator-5554', 'shell', 'getprop', 'sys.boot_completed']:
+            if self.boot_values:
+                return self.boot_values.pop(0) + '\n'
             return '1\n'
         if args == ['adb', '-s', 'emulator-5554', 'shell', 'dumpsys', 'window', 'windows']:
+            if self.window_failures:
+                self.window_failures -= 1
+                raise ObservationError('window service is not ready')
             return 'mCurrentFocus=Launcher\n'
         self.fail(f'unexpected device command: {args}')
 
@@ -89,9 +112,13 @@ class AdapterLifecycleTests(unittest.TestCase):
         for command in ('layout', 'sys.boot_completed', 'dumpsys'):
             self.assertTrue(any(command in args for args in self.calls), command)
         starts = [args for args in self.calls if args[0] == '/usr/bin/env']
-        self.assertEqual(starts, [[
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(starts[0][:4], [
             '/usr/bin/env', 'ANDROID_AVD_HOME=' + str(self.root),
-            'android', 'emulator', 'start', self.launch_name]])
+            'ANDROID_HOME=/sdk', 'ANDROID_SDK_ROOT=/sdk'])
+        self.assertEqual(starts[0][-4:], ['android', 'emulator', 'start', self.launch_name])
+        self.assertEqual(next(item.split('=', 1)[1] for item in starts[0]
+                              if item.startswith('DEVICE_LIBRARY_LAUNCH_ID=')), self.launch_token)
         self.assertEqual(self.lib.renew(lease['id'], self.token)['state'], 'active')
         handoff = self.lib.return_lease(lease['id'], self.token, 'done')
         self.assertEqual(self.lib.acknowledge(handoff['id'], self.token, 'stopped')['state'], 'closed')
@@ -153,6 +180,64 @@ class AdapterLifecycleTests(unittest.TestCase):
         self.assertEqual(self.lib.device(self.device['id'])['state'], 'available')
         self.assertEqual(self.lib.count_claims(), 0)
         self.assertEqual(sum(args[:3] == ['android', 'emulator', 'stop'] for args in self.calls), 1)
+
+    def test_cold_launch_waits_through_offline_unnamed_boot_and_window_failure(self):
+        self.boot_sequence = ['offline', 'unnamed', 'booting', 'ready']
+        self.boot_values = ['0', '1', '1', '1']
+        self.window_failures = 1
+        request = self.borrow()
+        self.assertEqual(request['state'], 'active')
+        self.assertEqual(sum(args[0] == '/usr/bin/env' for args in self.calls), 1)
+        self.assertEqual(sum(args[:4] == ['android', 'layout', '--device', 'emulator-5554']
+                             for args in self.calls), 1)
+        self.assertEqual(self.lib.count_claims(), 1)
+
+    def _launch_observation(self, serial_line, *, process_token='launch-123', process_count=1):
+        processes = '\n'.join(f'{pid} /sdk/emulator/emulator' for pid in range(123, 123 + process_count))
+        def runner(args):
+            if args == ['adb', 'devices', '-l']:
+                return 'List of devices attached\n' + (serial_line + '\n' if serial_line else '')
+            if args == ['ps', '-axo', 'pid=,comm=']:
+                return processes
+            if len(args) == 6 and args[:2] == ['ps', 'eww']:
+                pid = int(args[3])
+                return (f'/sdk/emulator/emulator -avd Test -port 5554 ANDROID_AVD_HOME={self.root} '
+                        f'DEVICE_LIBRARY_LAUNCH_ID={process_token}')
+            if args[:2] == ['adb', '-s'] and args[3:] == ['emu', 'avd', 'name']:
+                return 'Test\nOK\n'
+            self.fail(f'unexpected observation command: {args}')
+        d = dict(self.device)
+        d['launch_token'] = 'launch-123'
+        return AndroidAdapter(runner=runner).observe([d])
+
+    def test_launch_process_and_offline_serial_are_tied_by_unique_token_and_console_port(self):
+        observation = self._launch_observation('emulator-5554 offline transport_id:1')
+        self.assertTrue(observation['capacity_trusted'], observation['capacity_errors'])
+        target = observation['devices'][self.device['id']]
+        self.assertEqual(target['launch_state'], 'associated')
+        self.assertTrue(target['booting'])
+        self.assertEqual(target['serial'], 'emulator-5554')
+        self.assertEqual(observation['instances'], [])
+
+    def test_unmatched_launch_process_and_duplicate_instances_stay_untrusted(self):
+        mismatched = self._launch_observation('emulator-5554 offline transport_id:1',
+                                              process_token='another-launch')
+        self.assertFalse(mismatched['capacity_trusted'])
+        self.assertIn(self.device['id'], mismatched['device_errors'])
+        duplicate = self._launch_observation('emulator-5554 offline transport_id:1',
+                                             process_count=2)
+        self.assertFalse(duplicate['capacity_trusted'])
+        self.assertIn(self.device['id'], duplicate['device_errors'])
+
+    def test_launch_quiescence_checks_processes_that_are_not_emulators(self):
+        token = 'launch-123'
+        lingering = AndroidAdapter(runner=lambda args: f'123 /bin/sh -c wrapper DEVICE_LIBRARY_LAUNCH_ID={token}')
+        self.assertFalse(lingering.launch_quiescent(self.device, token, timeout=1))
+        absent = AndroidAdapter(runner=lambda args: '123 /bin/zsh -l')
+        self.assertTrue(absent.launch_quiescent(self.device, token, timeout=1))
+        failed = AndroidAdapter(runner=lambda args: (_ for _ in ()).throw(ObservationError('ps unreadable')))
+        with self.assertRaisesRegex(ObservationError, 'ps unreadable'):
+            failed.launch_quiescent(self.device, token, timeout=1)
 
     def test_owner_exit_waits_for_shutdown_and_unknown_inventory(self):
         r=self.lib.borrow('worker','session','owner',{'kind':'emulator'},self.token,owner_pid=os.getpid())
@@ -257,7 +342,7 @@ class AdapterLifecycleTests(unittest.TestCase):
     def test_expiry_unknown_before_stop_never_runs_lifecycle_command(self):
         request = self.borrow()
         original = self.lib.adapter.observe
-        def unknown(devices):
+        def unknown(devices, timeout=None):
             raise ObservationError('unknown inventory before expiry stop')
         self.lib.adapter.observe = unknown
         self.expire()
