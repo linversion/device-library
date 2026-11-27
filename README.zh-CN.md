@@ -23,10 +23,10 @@ python3 -m pip install .
 # 2. 启动协调器（首次运行创建账本；设备注册见 docs/operator.md）
 device-library serve --init
 
-# 3. 借用（另开一个终端；--owner-pid 必填，由你的运行环境提供）
+# 3. 借用（CLI 会从父进程链查找可验证的会话进程）
 device-library --credential-file ./my-loan.credential borrow \
   --kind emulator --requires api=35 --borrower alice --session run-42 \
-  --task checkout-test --request-key checkout-device --owner-pid "$DEVICE_LIBRARY_OWNER_PID" --wait 60
+  --task "运行结账流程回归测试。" --request-key checkout-device --wait 60
 
 # …… 用授予的 selector 直接操作设备 ……
 

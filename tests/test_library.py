@@ -1387,6 +1387,13 @@ class ProcessTests(unittest.TestCase):
         for pid in (True,None,0,1,-1,2**63,'12'):
             with self.assertRaises(process.ProcessUnknown):process.identity(pid)
 
+    def test_parent_process_reports_parent_pid_and_name(self):
+        parent_pid, parent_name = process.parent_process(os.getpid())
+        self.assertGreater(parent_pid, 0)
+        self.assertIsInstance(parent_name, str)
+        if parent_pid > 1:
+            self.assertTrue(parent_name)
+
     def test_real_process_birth_identity_and_exit(self):
         owner=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'])
         try:
@@ -1450,7 +1457,7 @@ class SocketTests(unittest.TestCase):
         credential=self.root/'borrower.token'
         code,out=self.cli('borrow','--kind','emulator','--borrower','b','--session','s',
                           '--request-key','k','--owner-pid',str(os.getpid()),'--wait','3',
-                          '--task','menubar-smoke',credential=credential)
+                          '--task','Verify the menu bar task label.',credential=credential)
         self.assertEqual(code,0,out)
         lease=out['result']['lease']
         for _ in range(60):
@@ -1461,9 +1468,9 @@ class SocketTests(unittest.TestCase):
         for claim in inventory['claims']:
             self.assertIn('task',claim)
         by_device={c['device']:c['task'] for c in inventory['claims']}
-        self.assertEqual(by_device.get(lease['device']),'menubar-smoke')
+        self.assertEqual(by_device.get(lease['device']),'Verify the menu bar task label.')
         shown=self.cli('lease','show',lease['id'],credential=credential)[1]['result']
-        self.assertEqual(shown['task'],'menubar-smoke')
+        self.assertEqual(shown['task'],'Verify the menu bar task label.')
 
     def test_cli_real_owner_exit_automatically_returns_emulator(self):
         admin=(self.runtime/'operator.credential').read_text()
@@ -1473,7 +1480,8 @@ class SocketTests(unittest.TestCase):
         try:
             credential=self.root/'owner.token'
             code,out=self.cli('borrow','--kind','emulator','--borrower','b','--session','s',
-                              '--request-key','owned','--owner-pid',str(owner.pid),'--wait','3',credential=credential)
+                              '--request-key','owned','--task','Run the checkout flow regression tests.',
+                              '--owner-pid',str(owner.pid),'--wait','3',credential=credential)
             self.assertEqual(code,0,out)
             lease=out['result']['lease'];lid=lease['id']
             self.assertGreater(lease['remaining_seconds'],1795)
@@ -1495,7 +1503,8 @@ class SocketTests(unittest.TestCase):
         spec={'avd_name':'fixture','avd_path':'fixture','avd_identity':'fixture','sdk_root':'fixture'}
         self.assertTrue(self.rpc('register',{'kind':'emulator','alias':'fixture','spec':spec},admin)['ok'])
         credential=self.root/'borrower.token'
-        command=('borrow','--kind','emulator','--borrower','independent','--session','s','--request-key','key','--owner-pid',str(os.getpid()),'--wait','3')
+        command=('borrow','--kind','emulator','--borrower','independent','--session','s','--request-key','key',
+                 '--task','Run the checkout flow regression tests.','--owner-pid',str(os.getpid()),'--wait','3')
         code,out=self.cli(*command,credential=credential)
         self.assertEqual(code,0,out);lid=out['result']['lease']['id']
         self.assertEqual(out['result']['lease']['owner_process']['pid'],os.getpid())
@@ -1540,7 +1549,8 @@ class SocketTests(unittest.TestCase):
         self.rpc('register',{'kind':'emulator','alias':'fixture','spec':spec},admin)
         credential=self.root/'borrower.token'
         code,out=self.cli('borrow','--kind','emulator','--borrower','b','--session','s',
-                          '--request-key','key','--owner-pid',str(os.getpid()),'--wait','3',credential=credential)
+                          '--request-key','key','--task','Run the checkout flow regression tests.',
+                          '--owner-pid',str(os.getpid()),'--wait','3',credential=credential)
         self.assertEqual(code,0,out)
         lid=out['result']['lease']['id']
         code,out=self.cli('return',lid,'--stopped','--wait','3',credential=credential)
@@ -1603,7 +1613,8 @@ class SocketTests(unittest.TestCase):
         self.rpc('register', {'kind':'emulator','alias':'fixture','spec':spec}, admin)
         borrower = self.root/'borrower.token'
         code, out = self.cli('borrow','--kind','emulator','--borrower','b','--session','s',
-                             '--request-key','key','--owner-pid',str(os.getpid()),'--wait','3',credential=borrower)
+                             '--request-key','key','--task','Run the checkout flow regression tests.',
+                             '--owner-pid',str(os.getpid()),'--wait','3',credential=borrower)
         self.assertEqual(code, 0, out)
         lid = out['result']['lease']['id']
         code, out = self.cli('return', lid, credential=borrower)

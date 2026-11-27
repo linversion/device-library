@@ -16,10 +16,9 @@ All CLI replies are JSON with `ok`, plus `result` or `reason` and an exit code.
 
 ```sh
 # 1. Borrow (queues or activates a lease; --wait polls up to N seconds)
-# DEVICE_LIBRARY_OWNER_PID is supplied by the agent/CI runtime: see Owner binding below.
 device-library --credential-file ./my-loan.credential borrow \
   --kind emulator --requires api=35 --borrower alice --session run-42 \
-  --task checkout-test --request-key checkout-device --owner-pid "$DEVICE_LIBRARY_OWNER_PID" --wait 60
+  --task "Run checkout flow regression tests." --request-key checkout-device --wait 60
 
 # 2. Work: use sim-use or adb directly with the granted selector, only while the lease is active.
 
@@ -48,16 +47,15 @@ The lookup is read-only and authenticated by your own credential file — the sa
 - `--requires KEY=VALUE` (repeatable) — capability constraints, e.g. `--requires api=35`.
 - `--wait SECONDS` — poll client-side; timeout leaves the request queued (exit 3) and returns its ID for later `request show`.
 - `--borrower` / `--session` / `--request-key` (required) — identity and idempotency; see above.
-- `--owner-pid PID` (required) — a stable task/session process supplied by your runtime; there is no default.
-- `--device ID`, `--task LABEL` — optional targeting and attribution.
+- `--owner-pid PID` — optional stable task/session process override; by default the CLI searches its parent chain.
+- `--device ID` — optional targeting.
+- `--task SENTENCE` (required) — a human-readable sentence describing what this borrow is for; leading and trailing whitespace is removed before it is recorded.
 
 ## Owner binding
 
-Choose the process whose lifetime actually covers the task and every device action/stream. The CLI never guesses a parent or ancestor. `owner_process` in the returned lease includes the selected PID and its birth identity; identical request retries retain the original binding.
+When `--owner-pid` is omitted, the CLI walks this command's parent chain and skips shells, interpreter processes and command wrappers. It selects the first remaining parent whose identity can be verified as alive and fails with a clear error if none exists. It never falls back to this short-lived command process. `owner_process` in the returned lease includes the selected PID and its birth identity; identical request retries retain the original binding.
 
-- **Direct process launch:** a long-lived Python runner can pass `str(os.getpid())` as the `--owner-pid` value when it calls `subprocess.run(["device-library", ..., "borrow", ..., "--owner-pid", str(os.getpid())])`. That runner must stay alive through work and return; the short-lived CLI PID is unsuitable.
-- **Separate short shells:** the runtime supplies the same stable task PID as `DEVICE_LIBRARY_OWNER_PID` to every shell. Use `--owner-pid "$DEVICE_LIBRARY_OWNER_PID"`; do not substitute the short shell's `$$` or infer a lifetime from `$PPID`. Ending a wrapper shell then leaves the loan intact.
-- **CI:** use the PID of a job supervisor that stays alive through borrow, all test steps, stream cleanup and return. A single shell script that owns that entire sequence may pass `--owner-pid "$$"`; separate CI step shells must use the runtime's stable supervisor PID instead. If the runtime cannot supply a stable owner, do not borrow until that integration is available.
+- **Direct process launch or CI:** pass an explicit `--owner-pid PID` when a specific long-lived task supervisor should own the loan instead of the first verifiable session process in the parent chain.
 
 Owner exit returns emulator loans automatically. Physical devices remain quarantined until a stopped return or operator reconciliation. An unprovable owner identity fails closed; the PID is never silently rebound on retry.
 
@@ -86,7 +84,7 @@ Retrying `recover` with the same lease/kind while its handoff is pending returns
 | Code | Meaning |
 | --- | --- |
 | 0 | Success |
-| 2 | Invalid input/conflict, including missing explicit owner PID |
+| 2 | Invalid input/conflict, including a missing purpose sentence or no verifiable session process |
 | 3 | Queued/preparing/recovery or return pending/wait elapsed |
 | 4 | Unauthorized or lease expired/fenced |
 | 5 | Quarantine/policy or terminal loan failure; borrow of a closed/cancelled/timed-out request |

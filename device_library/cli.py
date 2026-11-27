@@ -2,13 +2,75 @@
 import argparse
 import json
 import math
+import os
+import re
 import secrets
 import sqlite3
 import sys
 import time
 from pathlib import Path
+from . import process
 from .core import Fault, secure_write
 from .server import Server, call, production_runtime, read_credential, restore
+
+
+_PARENT_WRAPPERS = {
+    "ash", "bash", "busybox", "csh", "dash", "doas", "env", "fish", "gmake",
+    "ionice", "ksh", "make", "nice", "nohup", "nu", "nushell", "parallel",
+    "powershell", "pwsh", "sh", "sudo", "tcsh", "timeout", "gtimeout", "xargs",
+    "zsh", "setsid", "stdbuf", "unbuffer", "taskset", "chronic", "just", "ninja",
+}
+_PARENT_INTERPRETERS = (
+    r"python(?:\d+(?:\.\d+)*)?", r"pypy(?:\d+(?:\.\d+)*)?", r"node(?:js)?",
+    r"ruby(?:\d+(?:\.\d+)*)?", r"perl(?:\d+(?:\.\d+)*)?", r"php(?:\d+(?:\.\d+)*)?",
+    r"lua(?:\d+(?:\.\d+)*)?", r"javaw?", r"rscript", r"osascript", r"swift",
+)
+
+
+def _is_parent_wrapper(name):
+    executable = Path(name).name.casefold()
+    return executable in _PARENT_WRAPPERS or any(
+        re.fullmatch(pattern, executable) for pattern in _PARENT_INTERPRETERS
+    )
+
+
+def _automatic_owner_pid():
+    current_pid = os.getpid()
+    seen = {current_pid}
+    for _ in range(128):
+        try:
+            parent_pid, parent_name = process.parent_process(current_pid)
+        except process.ProcessUnknown:
+            return None
+        if type(parent_pid) is not int or parent_pid <= 1 or parent_pid in seen:
+            return None
+        seen.add(parent_pid)
+        if _is_parent_wrapper(parent_name):
+            current_pid = parent_pid
+            continue
+        try:
+            return parent_pid if process.identity(parent_pid) is not None else None
+        except process.ProcessUnknown:
+            return None
+    return None
+
+
+def _borrow_task(value, session, request_key, device):
+    remedy = (
+        "Describe what this device borrow is for in a human-readable sentence with --task; "
+        "do not use the session ID, request key, or device ID as the purpose."
+    )
+    if value is None or not value.strip():
+        raise Fault("borrow_task_required", details={"remedy": remedy})
+    task = value.strip()
+    identifiers = {str(item).strip().casefold() for item in (session, request_key, device) if item}
+    has_non_ascii_letter = any(char.isalpha() and not char.isascii() for char in task)
+    has_sentence_break = any(char.isspace() or char in "!?。！？" for char in task)
+    if (not any(char.isalpha() for char in task)
+            or task.casefold() in identifiers
+            or not (has_sentence_break or has_non_ascii_letter)):
+        raise Fault("borrow_task_must_describe_purpose", details={"remedy": remedy})
+    return task
 
 
 def parser():
@@ -32,15 +94,16 @@ def parser():
                        epilog="""standard three-step flow:
   device-library --credential-file ./my-loan.credential borrow \\
       --kind emulator --borrower alice --session run-42 \\
-      --request-key checkout-device --owner-pid "$DEVICE_LIBRARY_OWNER_PID" --wait 60
+      --task "Run checkout flow regression tests." --request-key checkout-device --wait 60
   # ... operate the device directly with sim-use or adb using the granted selector ...
   device-library --credential-file ./my-loan.credential return LEASE_ID --stopped
 
 --stopped attests that all direct actions and streams stopped and completes
 the return handoff acknowledgement in one step.
-DEVICE_LIBRARY_OWNER_PID must be supplied by your runtime: a stable task/session
-process that outlives every short shell and all device actions. No parent PID is
-guessed; do not use a temporary shell's $$ or an unverified ancestor PID.""")
+When --owner-pid is omitted, the CLI walks this command's parent chain, skips
+shells, interpreters, and command wrappers, then uses the first parent whose
+process identity is verifiably alive. It fails if no such session process exists;
+it never falls back to this short-lived command process.""")
     b.add_argument("--kind", choices=["physical","emulator","any"], required=True,
                    help="kind of device to borrow (a request borrows exactly one device)")
     b.add_argument("--borrower", required=True, help="your borrower identity label (attribution, not authentication)")
@@ -48,9 +111,9 @@ guessed; do not use a temporary shell's $$ or an unverified ancestor PID.""")
                    help="stable session ID; reuse it with the same key and credential file to retrieve your request")
     b.add_argument("--request-key", required=True,
                    help="idempotency key: retry the identical request to retrieve it; use a fresh key for a new loan")
-    b.add_argument("--task", default="", help="optional task label recorded in the ledger")
+    b.add_argument("--task", help="human-readable sentence describing this borrow (required)")
     b.add_argument("--owner-pid", type=int,
-                   help="required stable task/session PID provided by your runtime; exit ends loan (no default)")
+                   help="explicit stable task/session PID; exit ends loan (default: find a verifiable session parent)")
     b.add_argument("--device", help="request a specific registered device ID")
     b.add_argument("--requires", action="append", default=[], metavar="KEY=VALUE",
                    help="capability constraint, repeatable, e.g. --requires api=35")
@@ -164,7 +227,15 @@ def main(argv=None):
             if command == "return" and a.wait and not a.stopped:
                 raise Fault("return_wait_requires_stopped_attestation")
             if command == "borrow":
-                if a.owner_pid is None or a.owner_pid <= 1:
+                task = _borrow_task(a.task, a.session, a.request_key, a.device)
+                owner_pid = a.owner_pid
+                if owner_pid is None:
+                    owner_pid = _automatic_owner_pid()
+                    if owner_pid is None:
+                        raise Fault("borrow_session_process_unavailable", details={
+                            "remedy": "No provable session process was found in this command's parent chain. "
+                                      "Pass --owner-pid with a stable session process PID that outlives device actions."})
+                elif owner_pid <= 1:
                     raise Fault("borrow_requires_owner_pid", details={
                         "remedy": "Pass --owner-pid with the stable task/session process PID supplied by your runtime; it must outlive short shells and all device actions."})
                 if not math.isfinite(a.wait) or a.wait < 0 or a.wait > 86400:
@@ -178,8 +249,8 @@ def main(argv=None):
                 requires = {}
                 for entry in a.requires:
                     k, v = entry.split("=", 1); requires[k] = v
-                args = {"borrower":a.borrower,"session":a.session,"key":a.request_key,"owner_pid":a.owner_pid,
-                        "body":{"kind":a.kind,"task":a.task,"device":a.device,"requires":requires,"queue_timeout":a.queue_timeout}}
+                args = {"borrower":a.borrower,"session":a.session,"key":a.request_key,"owner_pid":owner_pid,
+                        "body":{"kind":a.kind,"task":task,"device":a.device,"requires":requires,"queue_timeout":a.queue_timeout}}
             elif command in ("request","lease","handoff","operation"):
                 if command == "request" and a.verb == "find":
                     if a.id is not None or not (a.borrower and a.session and a.request_key):

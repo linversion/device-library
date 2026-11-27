@@ -138,6 +138,7 @@ class LeaseViewTests(unittest.TestCase):
         credential.chmod(0o600)
         args = ['--credential-file', str(credential), 'borrow', '--kind', 'emulator',
                 '--borrower', 'borrower', '--session', 'session', '--request-key', 'k',
+                '--task', 'Run the checkout flow regression tests.',
                 '--owner-pid', str(os.getpid()), '--wait', '8']
         def execute(expected):
             retry = self.lib.borrow('borrower', 'session', 'k', {'kind':'emulator'}, self.token)
@@ -167,23 +168,100 @@ class BorrowerCliTests(unittest.TestCase):
         return [sys.executable, '-m', 'device_library', '--test-runtime', str(self.runtime),
                 '--credential-file', str(credential), *extra]
 
-    def test_short_shell_without_owner_is_explicitly_rejected(self):
-        self.register(); credential = self.root/'no-owner.token'
-        args = self.command(credential, 'borrow', '--kind', 'emulator', '--borrower', 'b',
-                            '--session', 's', '--request-key', 'short', '--wait', '3')
-        p = subprocess.run(['/bin/sh', '-c', shlex.join(args)+'; :'], cwd=fixtures.ROOT,
-                           capture_output=True, text=True, timeout=10)
-        out = json.loads(p.stdout)
-        self.assertFalse(out['ok'])
-        self.assertEqual(out['reason'], 'borrow_requires_owner_pid')
+    def run_main(self, credential, *extra):
+        output = io.StringIO()
+        argv = ['--test-runtime', str(self.runtime), '--credential-file', str(credential), *extra]
+        with contextlib.redirect_stdout(output):
+            code = cli.main(argv)
+        return code, json.loads(output.getvalue())
+
+    def test_borrow_requires_nonblank_task(self):
+        credential = self.root/'missing-task.token'
+        base = ['borrow', '--kind', 'emulator', '--borrower', 'b', '--session', 's', '--request-key', 'key']
+        for extra in ((), ('--task', ''), ('--task', ' \t  ')):
+            with self.subTest(task=extra):
+                code, out = self.run_main(credential, *base, *extra)
+                self.assertEqual(code, 2, out)
+                self.assertEqual(out['reason'], 'borrow_task_required')
+                self.assertIn('what this device borrow is for', out['details']['remedy'])
+
+    def test_task_cannot_be_an_identifier(self):
+        base = ['borrow', '--kind', 'emulator', '--borrower', 'b', '--session', 'session-42',
+                '--request-key', 'request-abc', '--device', 'device-7']
+        for task in ('session-42', 'request-abc', 'device-7', 'checkout-test'):
+            with self.subTest(task=task):
+                code, out = self.run_main(self.root/'identifier-task.token', *base, '--task', task)
+                self.assertEqual(code, 2, out)
+                self.assertEqual(out['reason'], 'borrow_task_must_describe_purpose')
+                self.assertIn('what this device borrow is for', out['details']['remedy'])
+
+    def test_short_shell_parent_chain_selects_and_records_session_owner(self):
+        self.register()
+        owner = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+        try:
+            credential = self.root/'automatic-owner.token'
+            parent_chain = {
+                os.getpid(): (91001, 'zsh'),
+                91001: (91002, 'python3.13'),
+                91002: (owner.pid, 'firstmate-session'),
+            }
+            with patch('device_library.process.parent_process', side_effect=lambda pid: parent_chain[pid]):
+                code, out = self.run_main(credential, 'borrow', '--kind', 'emulator', '--borrower', 'b',
+                                          '--session', 's', '--request-key', 'automatic',
+                                          '--task', '  Run the checkout flow regression tests.  ', '--wait', '3')
+            self.assertEqual(code, 0, out)
+            lease = out['result']['lease']
+            self.assertEqual(lease['owner_process']['pid'], owner.pid)
+            self.assertEqual(out['result']['body']['task'], 'Run the checkout flow regression tests.')
+            claim = self.rpc('devices')['result']['claims'][0]
+            self.assertEqual(claim['task'], 'Run the checkout flow regression tests.')
+        finally:
+            if owner.poll() is None:
+                owner.terminate(); owner.wait(5)
+
+    def test_parent_chain_with_only_shell_and_init_fails_closed(self):
+        self.register()
+        credential = self.root/'no-session-owner.token'
+        parent_chain = {os.getpid(): (92001, 'bash'), 92001: (1, 'init')}
+        with patch('device_library.process.parent_process', side_effect=lambda pid: parent_chain[pid]):
+            code, out = self.run_main(credential, 'borrow', '--kind', 'emulator', '--borrower', 'b',
+                                      '--session', 's', '--request-key', 'no-owner',
+                                      '--task', 'Run the checkout flow regression tests.')
+        self.assertEqual(code, 2, out)
+        self.assertEqual(out['reason'], 'borrow_session_process_unavailable')
+        self.assertIn('no provable session process', out['details']['remedy'].lower())
         self.assertEqual(self.rpc('devices')['result']['claims'], [])
+        self.assertFalse(credential.exists())
+
+    def test_explicit_owner_pid_does_not_walk_parent_chain(self):
+        self.register()
+        owner = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+        try:
+            credential = self.root/'explicit-owner.token'
+            with patch('device_library.process.parent_process', side_effect=AssertionError('unexpected parent walk')):
+                code, out = self.run_main(credential, 'borrow', '--kind', 'emulator', '--borrower', 'b',
+                                          '--session', 's', '--request-key', 'explicit',
+                                          '--task', 'Run the checkout flow regression tests.',
+                                          '--owner-pid', str(owner.pid), '--wait', '3')
+            self.assertEqual(code, 0, out)
+            self.assertEqual(out['result']['lease']['owner_process']['pid'], owner.pid)
+        finally:
+            if owner.poll() is None:
+                owner.terminate(); owner.wait(5)
+
+    def test_invalid_explicit_owner_pid_keeps_existing_validation(self):
+        code, out = self.run_main(self.root/'invalid-owner.token', 'borrow', '--kind', 'emulator',
+                                  '--borrower', 'b', '--session', 's', '--request-key', 'invalid',
+                                  '--task', 'Run the checkout flow regression tests.', '--owner-pid', '1')
+        self.assertEqual(code, 2, out)
+        self.assertEqual(out['reason'], 'borrow_requires_owner_pid')
 
     def test_two_independent_short_shells_keep_stable_owner_until_it_exits(self):
         self.register(); owner = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
         try:
             credential = self.root/'owner.token'
             args = self.command(credential, 'borrow', '--kind', 'emulator', '--borrower', 'b',
-                                '--session', 's', '--request-key', 'short', '--wait', '3',
+                                '--session', 's', '--request-key', 'short', '--task', 'Run the checkout flow regression tests.', '--wait', '3',
                                 '--owner-pid', str(owner.pid))
             p = subprocess.run(['/bin/sh', '-c', shlex.join(args)+'; :'], cwd=fixtures.ROOT,
                                capture_output=True, text=True, timeout=10)
@@ -208,7 +286,7 @@ class BorrowerCliTests(unittest.TestCase):
         self.register(); self.fixture.write_text('{"fail_start":true}')
         credential = self.root/'failed.token'
         args = ('borrow','--kind','emulator','--borrower','b','--session','s','--request-key','failure',
-                '--owner-pid',str(os.getpid()),'--wait','8')
+                '--task','Run the checkout flow regression tests.','--owner-pid',str(os.getpid()),'--wait','8')
         started = time.monotonic(); code, out = self.cli(*args, credential=credential)
         self.assertEqual(code, 5, out)
         self.assertLess(time.monotonic()-started, 4)

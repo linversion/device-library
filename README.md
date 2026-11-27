@@ -26,10 +26,10 @@ python3 -m pip install .
 # 2. Start the coordinator (first run creates the ledger; register devices per docs/operator.md)
 device-library serve --init
 
-# 3. Borrow (from another terminal; --owner-pid is required, supplied by your runtime)
+# 3. Borrow (the CLI finds a verifiable session process in its parent chain)
 device-library --credential-file ./my-loan.credential borrow \
   --kind emulator --requires api=35 --borrower alice --session run-42 \
-  --task checkout-test --request-key checkout-device --owner-pid "$DEVICE_LIBRARY_OWNER_PID" --wait 60
+  --task "Run checkout flow regression tests." --request-key checkout-device --wait 60
 
 # ... work on the device directly with sim-use or adb using the granted selector ...
 

@@ -10,6 +10,57 @@ class ProcessUnknown(Exception):
     pass
 
 
+def parent_process(pid):
+    """Return (parent PID, parent command name) for a live process."""
+    if type(pid) is not int or not 1 < pid <= 2**31-1:
+        raise ProcessUnknown("process PID must fit a positive kernel pid_t greater than one")
+    try:
+        if sys.platform == "linux":
+            def stat_info(process_pid):
+                stat = (Path("/proc") / str(process_pid) / "stat").read_text()
+                left, right = stat.find("("), stat.rindex(")")
+                fields = stat[right + 2:].split()
+                return int(fields[1]), stat[left + 1:right]
+
+            parent_pid, _ = stat_info(pid)
+            if parent_pid <= 1:
+                return parent_pid, "init"
+            _, name = stat_info(parent_pid)
+            return parent_pid, name
+        if sys.platform == "darwin":
+            class BSDInfo(ctypes.Structure):
+                _fields_ = [(name, ctypes.c_uint32) for name in
+                            ("flags", "status", "xstatus", "pid", "ppid", "uid", "gid",
+                             "ruid", "rgid", "svuid", "svgid", "reserved")]
+                _fields_ += [("comm", ctypes.c_char * 16), ("name", ctypes.c_char * 32)]
+                _fields_ += [(name, ctypes.c_uint32) for name in
+                             ("nfiles", "pgid", "jobc", "tdev", "tpgid", "nice")]
+                _fields_ += [("start_sec", ctypes.c_uint64), ("start_usec", ctypes.c_uint64)]
+
+            def info(process_pid):
+                lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+                lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+                                            ctypes.c_void_p, ctypes.c_int]
+                lib.proc_pidinfo.restype = ctypes.c_int
+                process = BSDInfo()
+                size = lib.proc_pidinfo(process_pid, 3, 0, ctypes.byref(process), ctypes.sizeof(process))
+                if size != ctypes.sizeof(process) or process.pid != process_pid or process.status == 5:
+                    raise ProcessUnknown("kernel process information unavailable")
+                return process
+
+            parent_pid = info(pid).ppid
+            if parent_pid <= 1:
+                return parent_pid, "init"
+            parent = info(parent_pid)
+            name = (parent.name or parent.comm).decode("utf-8", errors="replace")
+            return parent_pid, name
+        raise ProcessUnknown("unsupported process parent platform")
+    except ProcessUnknown:
+        raise
+    except (OSError, ValueError, IndexError, AttributeError) as exc:
+        raise ProcessUnknown("parent process information unavailable") from exc
+
+
 def identity(pid):
     """Return stable birth identity, None for exit/zombie, or raise uncertainty."""
     if type(pid) is not int or not 1 < pid <= 2**31-1:
