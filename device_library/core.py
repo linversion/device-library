@@ -630,12 +630,18 @@ class Library:
         for d in devices:
             if d["kind"] != "emulator" or d["state"] == "retired":
                 continue
-            row = self.db.execute("""SELECT o.id,l.state AS lease_state FROM operations o
-                JOIN leases l ON l.id=o.lease WHERE o.device=? AND o.kind='prepare'
-                AND o.state='running' AND o.epoch=? AND o.fence=?
-                ORDER BY o.created DESC LIMIT 1""", (d["id"], self.epoch, d["fence"])).fetchone()
+            row = self.db.execute("""SELECT o.id,o.result AS operation_result,
+                l.state AS lease_state FROM operations o JOIN leases l ON l.id=o.lease
+                WHERE o.device=? AND o.kind='prepare' AND o.state='running'
+                AND o.epoch=? AND o.fence=? ORDER BY o.created DESC LIMIT 1""",
+                (d["id"], self.epoch, d["fence"])).fetchone()
             if row and row["lease_state"] in ("reserved", "returning"):
-                d["launch_token"] = row["id"]
+                operation_result = json.loads(row["operation_result"] or "{}")
+                if not isinstance(operation_result, dict):
+                    raise ObservationError("prepare operation launch metadata is invalid")
+                launch = operation_result.get("launch")
+                if isinstance(launch, dict) and launch.get("id") == row["id"]:
+                    d["launch_token"] = row["id"]
         return devices
 
     def _observe_gated(self, devices, timeout=None):

@@ -25,6 +25,9 @@ class AdapterLifecycleTests(unittest.TestCase):
         self.boot_values = []
         self.window_failures = 0
         self.launch_name = 'Test'
+        self.command_port_args = '-port 5554'
+        self.listener_ports = [5554]
+        self.duplicate_transport = False
         self.delayed_stop = False
         self.calls = []
         self.layout = '{"elements":[]}'
@@ -64,8 +67,11 @@ class AdapterLifecycleTests(unittest.TestCase):
                 self.boot_sequence_index += 1
                 if self.boot_stage == 'offline':
                     return 'List of devices attached\nemulator-5554 offline transport_id:1\n'
-            return 'List of devices attached\n' + (
+            inventory = 'List of devices attached\n' + (
                 'emulator-5554 device transport_id:1\n' if self.running else '')
+            if self.running and self.duplicate_transport:
+                inventory += 'emulator-5554 device transport_id:2\n'
+            return inventory
         if args == ['adb', '-s', 'emulator-5554', 'emu', 'avd', 'name']:
             if self.boot_stage == 'unnamed':
                 return '\n'
@@ -76,7 +82,13 @@ class AdapterLifecycleTests(unittest.TestCase):
             return '123 /sdk/emulator/emulator' if self.running else ''
         if args == ['ps', 'eww', '-p', '123', '-o', 'command=']:
             token = f' DEVICE_LIBRARY_LAUNCH_ID={self.launch_token}' if self.launch_token else ''
-            return f'/sdk/emulator/emulator -avd {self.launch_name} -port 5554 ANDROID_AVD_HOME={self.root}{token}'
+            port_args = f' {self.command_port_args}' if self.command_port_args else ''
+            return f'/sdk/emulator/emulator -avd {self.launch_name}{port_args} ANDROID_AVD_HOME={self.root}{token}'
+        if args[:2] == ['lsof', '-nP']:
+            rows = ['COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME']
+            rows.extend(f'emulator 123 stan 10u IPv4 0x1 0t0 TCP 127.0.0.1:{port} (LISTEN)'
+                        for port in self.listener_ports)
+            return '\n'.join(rows) + '\n'
         if args[:5] == ['android', 'layout', '--device', 'emulator-5554', '--full']:
             if '--output' in args:
                 if self.missing_layouts:
@@ -126,6 +138,43 @@ class AdapterLifecycleTests(unittest.TestCase):
         self.assertEqual(self.lib.count_claims(), 1)
         self.assertTrue(self.running)
         self.assertFalse(any(args[:3] == ['android', 'emulator', 'stop'] for args in self.calls))
+
+    def assert_startup_console_port_unproven(self):
+        request = self.borrow()
+        self.assertNotEqual(request['state'], 'active')
+        self.assertEqual(self.lib.device(self.device['id'])['state'], 'quarantined')
+        self.assertEqual(self.lib._isolated_devices.get(self.device['id']),
+                         'startup emulator console port cannot be proven')
+        self.assertEqual(self.lib.count_claims(), 1)
+
+    def test_startup_without_port_flag_uses_listener_and_continues_boot_wait(self):
+        self.command_port_args = ''
+        request = self.borrow()
+        self.assertEqual(request['state'], 'active')
+        self.assertEqual(request['selector']['serial'], 'emulator-5554')
+        self.assertTrue(any(args == ['adb', '-s', 'emulator-5554', 'shell',
+                                     'getprop', 'sys.boot_completed']
+                            for args in self.calls))
+
+    def test_startup_without_listener_does_not_lend(self):
+        self.command_port_args = ''
+        self.listener_ports = []
+        self.assert_startup_console_port_unproven()
+
+    def test_startup_with_multiple_even_listeners_does_not_lend(self):
+        self.command_port_args = ''
+        self.listener_ports = [5554, 5556]
+        self.assert_startup_console_port_unproven()
+
+    def test_startup_command_port_conflict_does_not_lend(self):
+        self.command_port_args = '-port 5556'
+        self.assert_startup_console_port_unproven()
+
+    def test_startup_duplicate_transport_does_not_lend(self):
+        self.duplicate_transport = True
+        request = self.borrow()
+        self.assertNotEqual(request['state'], 'active')
+        self.assertFalse(self.lib.capacity_trusted)
 
     def test_retention_expiry_stops_and_releases_after_observed_exit(self):
         request = self.borrow()
@@ -201,8 +250,14 @@ class AdapterLifecycleTests(unittest.TestCase):
                 return processes
             if len(args) == 6 and args[:2] == ['ps', 'eww']:
                 pid = int(args[3])
-                return (f'/sdk/emulator/emulator -avd Test -port 5554 ANDROID_AVD_HOME={self.root} '
+                port_args = f' {self.command_port_args}' if self.command_port_args else ''
+                return (f'/sdk/emulator/emulator -avd Test{port_args} ANDROID_AVD_HOME={self.root} '
                         f'DEVICE_LIBRARY_LAUNCH_ID={process_token}')
+            if args[:2] == ['lsof', '-nP']:
+                rows = ['COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME']
+                rows.extend(f'emulator {args[4]} stan 10u IPv4 0x1 0t0 TCP 127.0.0.1:{port} (LISTEN)'
+                            for port in self.listener_ports)
+                return '\n'.join(rows) + '\n'
             if args[:2] == ['adb', '-s'] and args[3:] == ['emu', 'avd', 'name']:
                 return 'Test\nOK\n'
             self.fail(f'unexpected observation command: {args}')
@@ -218,6 +273,40 @@ class AdapterLifecycleTests(unittest.TestCase):
         self.assertTrue(target['booting'])
         self.assertEqual(target['serial'], 'emulator-5554')
         self.assertEqual(observation['instances'], [])
+
+    def test_launch_without_command_port_uses_local_listener_and_serial(self):
+        self.command_port_args = ''
+        observation = self._launch_observation('emulator-5554 offline transport_id:1')
+        self.assertTrue(observation['capacity_trusted'], observation['capacity_errors'])
+        target = observation['devices'][self.device['id']]
+        self.assertEqual(target['serial'], 'emulator-5554')
+        self.assertTrue(target['booting'])
+
+    def test_launch_without_listener_or_with_multiple_ports_is_untrusted(self):
+        self.command_port_args = ''
+        for ports in ([], [5554, 5556]):
+            with self.subTest(ports=ports):
+                self.listener_ports = ports
+                observation = self._launch_observation('emulator-5554 offline transport_id:1')
+                self.assertFalse(observation['capacity_trusted'])
+                self.assertIn('startup emulator console port cannot be proven',
+                              observation['capacity_errors'])
+
+    def test_launch_command_port_must_match_listener(self):
+        self.command_port_args = '-port 5556'
+        observation = self._launch_observation('emulator-5554 offline transport_id:1')
+        self.assertFalse(observation['capacity_trusted'])
+        self.assertIn('startup emulator console port cannot be proven',
+                      observation['capacity_errors'])
+
+    def test_launch_ports_uses_console_port_and_duplicate_transports_fail(self):
+        self.command_port_args = '-ports 5554,5555'
+        good = self._launch_observation('emulator-5554 offline transport_id:1')
+        self.assertTrue(good['capacity_trusted'], good['capacity_errors'])
+        duplicated = self._launch_observation(
+            'emulator-5554 offline transport_id:1\nemulator-5554 offline transport_id:2')
+        self.assertFalse(duplicated['capacity_trusted'])
+        self.assertTrue(any('ambiguous' in error for error in duplicated['capacity_errors']))
 
     def test_unmatched_launch_process_and_duplicate_instances_stay_untrusted(self):
         mismatched = self._launch_observation('emulator-5554 offline transport_id:1',

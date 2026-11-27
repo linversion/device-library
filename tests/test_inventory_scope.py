@@ -31,6 +31,7 @@ class WedgedEmulatorScopeTests(unittest.TestCase):
         # Scenario flags; setUp registers with a quiet host (nothing running).
         self.adb_online = False
         self.good_process = False
+        self.launch_token = None
         self.wedged_process = False
         self.extra_process = None
         self.lib = Library(self.root / 'ledger', AndroidAdapter(runner=self.run_command),
@@ -55,6 +56,8 @@ class WedgedEmulatorScopeTests(unittest.TestCase):
         if args[0] == '/usr/bin/env':
             self.good_process = True
             self.adb_online = True
+            self.launch_token = next((item.split('=', 1)[1] for item in args
+                                      if item.startswith('DEVICE_LIBRARY_LAUNCH_ID=')), None)
             return 'Emulator started successfully\n'
         if args == ['android', 'emulator', 'stop', 'emulator-5554']:
             self.good_process = False
@@ -76,7 +79,14 @@ class WedgedEmulatorScopeTests(unittest.TestCase):
             return '\n'.join(lines)
         if args[:3] == ['ps', 'eww', '-p']:
             name = {'123': 'Good', '124': 'Wedged', '125': self.extra_process}[args[3]]
-            return f'/sdk/emulator/emulator -avd {name} ANDROID_AVD_HOME={self.root}'
+            token = (f' DEVICE_LIBRARY_LAUNCH_ID={self.launch_token}'
+                     if name == 'Good' and self.launch_token else '')
+            return f'/sdk/emulator/emulator -avd {name} ANDROID_AVD_HOME={self.root}{token}'
+        if args[:2] == ['lsof', '-nP']:
+            rows = ['COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME']
+            if args[4] == '123' and self.good_process:
+                rows.append('emulator 123 stan 10u IPv4 0x1 0t0 TCP 127.0.0.1:5554 (LISTEN)')
+            return '\n'.join(rows) + '\n'
         if args[:5] == ['android', 'layout', '--device', 'emulator-5554', '--full']:
             Path(args[args.index('--output') + 1]).write_text('{"elements":[]}')
             return ''

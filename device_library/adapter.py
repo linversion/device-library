@@ -1,4 +1,5 @@
 """Narrow lifecycle/recovery adapters. No ordinary borrower action gateway."""
+import ipaddress
 import json
 import os
 import re
@@ -107,6 +108,59 @@ class AndroidAdapter:
             return self._run(args, timeout=timeout)
         return self.runner(args)
 
+    @staticmethod
+    def _command_line_console_port(details):
+        present = re.findall(r"(?<!\S)-ports?(?=$|[=\s])", details)
+        if not present:
+            return None
+        flags = re.findall(r"(?<!\S)(-ports?)(?:=|\s+)([^\s]*)", details)
+        if len(flags) != 1 or len(flags) != len(present):
+            raise ObservationError("startup emulator console port cannot be proven")
+        flag, value = flags[0]
+        value = value.strip("\"'")
+        if flag == "-port":
+            if not re.fullmatch(r"\d+", value):
+                raise ObservationError("startup emulator console port cannot be proven")
+            return int(value)
+        ports = value.split(",")
+        if (not ports or any(not re.fullmatch(r"\d+", item) for item in ports) or
+                len(ports) > 2):
+            raise ObservationError("startup emulator console port cannot be proven")
+        return int(ports[0])
+
+    def _listening_console_ports(self, pid, run):
+        output = run(["lsof", "-nP", "-a", "-p", pid,
+                      "-iTCP", "-sTCP:LISTEN"])
+        ports = set()
+        for line in output.splitlines():
+            if not re.search(r"\bTCP\b.*\(LISTEN\)", line):
+                continue
+            match = re.search(r"\bTCP\s+(\S+)\s+\(LISTEN\)", line)
+            if not match:
+                raise ObservationError("startup emulator console port cannot be proven")
+            endpoint = match.group(1)
+            if endpoint.startswith("["):
+                close = endpoint.find("]")
+                if close < 0 or endpoint[close + 1:close + 2] != ":":
+                    raise ObservationError("startup emulator console port cannot be proven")
+                host, raw_port = endpoint[1:close], endpoint[close + 2:]
+            else:
+                host, separator, raw_port = endpoint.rpartition(":")
+                if not separator:
+                    raise ObservationError("startup emulator console port cannot be proven")
+            if host == "*":
+                continue
+            try:
+                address = ipaddress.ip_address(host)
+                port = int(raw_port)
+            except ValueError as exc:
+                raise ObservationError("startup emulator console port cannot be proven") from exc
+            if not 1 <= port <= 65535:
+                raise ObservationError("startup emulator console port cannot be proven")
+            if address.is_loopback and port % 2 == 0:
+                ports.add(port)
+        return ports
+
     def adb_target(self, serial, *args, timeout=90):
         if not serial or serial.startswith("-"):
             raise ObservationError("invalid explicit serial")
@@ -134,7 +188,7 @@ class AndroidAdapter:
         raw = run([self.adb, "devices", "-l"])
         if not raw.startswith("List of devices attached"):
             raise ObservationError("unrecognized adb inventory")
-        transports, emulators = {}, []
+        transports, emulators, emulator_transports = {}, [], []
         capacity_errors = []
         transport_errors = {}
         for line in raw.splitlines()[1:]:
@@ -148,6 +202,7 @@ class AndroidAdapter:
                               if p.startswith("transport_id:")), None)
             entry = {"serial": serial, "transport": transport, "online": status == "device"}
             if serial.startswith("emulator-"):
+                emulator_transports.append(entry)
                 # ADB's emulator inventory alone cannot prove a stopped/offline
                 # emulator process does not exist; an unreadable emulator
                 # transport degrades global capacity trust, never one device.
@@ -186,15 +241,18 @@ class AndroidAdapter:
                     continue
                 name = match.group(1).strip()
                 token = re.search(r"(?:^|\s)DEVICE_LIBRARY_LAUNCH_ID=([\w-]+)(?:\s|$)", details)
-                port = re.search(r"(?:^|\s)-port\s+(\d+)(?:\s|$)", details)
-                ports = re.search(r"(?:^|\s)-ports\s+(\d+)(?:,\d+)?(?:\s|$)", details)
+                try:
+                    port = self._command_line_console_port(details)
+                    port_error = None
+                except ObservationError as exc:
+                    port, port_error = None, str(exc)
                 processes.append({"pid": pid, "avd": name, "details": details,
                                   "launch_id": token.group(1) if token else None,
-                                  "port": (port or ports).group(1) if (port or ports) else None})
+                                  "port": port, "port_error": port_error})
 
         def serial_port(serial):
             match = re.fullmatch(r"emulator-(\d+)", serial or "")
-            return match.group(1) if match else None
+            return int(match.group(1)) if match else None
 
         def process_root_matches(process, spec):
             root = str(Path(spec["avd_path"]).resolve().parent)
@@ -225,15 +283,32 @@ class AndroidAdapter:
                     capacity_errors.append(reason)
                     launch_observations[d["id"]] = {"trusted": False, "launch_state": "unknown", "reason": reason}
                     continue
-                if not process["port"]:
+                if process["port_error"]:
                     reason = "startup emulator console port cannot be proven"
                     capacity_errors.append(reason)
                     launch_observations[d["id"]] = {"trusted": False, "launch_state": "unknown", "reason": reason}
                     continue
-                linked = [entry for serial, entry in transports.items()
-                          if serial_port(serial) == process["port"]]
+                try:
+                    listening_ports = self._listening_console_ports(process["pid"], run)
+                except (ObservationError, OSError, ValueError):
+                    listening_ports = set()
+                if (len(listening_ports) != 1 or
+                        (process["port"] is not None and
+                         process["port"] != next(iter(listening_ports), None))):
+                    reason = "startup emulator console port cannot be proven"
+                    capacity_errors.append(reason)
+                    launch_observations[d["id"]] = {"trusted": False, "launch_state": "unknown", "reason": reason}
+                    continue
+                console_port = next(iter(listening_ports))
+                linked = [entry for entry in emulator_transports
+                          if serial_port(entry["serial"]) == console_port]
                 if len(linked) > 1:
                     reason = "startup emulator console port is ambiguous"
+                    capacity_errors.append(reason)
+                    launch_observations[d["id"]] = {"trusted": False, "launch_state": "unknown", "reason": reason}
+                    continue
+                if linked and linked[0]["serial"] != "emulator-" + str(console_port):
+                    reason = "startup emulator console port cannot be proven"
                     capacity_errors.append(reason)
                     launch_observations[d["id"]] = {"trusted": False, "launch_state": "unknown", "reason": reason}
                     continue
