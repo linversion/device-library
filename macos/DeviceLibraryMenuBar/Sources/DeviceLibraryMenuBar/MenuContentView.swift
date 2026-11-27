@@ -155,6 +155,8 @@ struct MenuContentView: View {
 }
 
 private struct DeviceRow: View {
+    @Environment(\.colorScheme) private var colorScheme
+
     let device: Device
     let task: String?
     let anomalyDetail: String?
@@ -178,7 +180,9 @@ private struct DeviceRow: View {
                     .foregroundStyle(.secondary)
                 Text("任务: \(DevicePresenter.taskLabel(task))")
                     .font(.caption)
-                    .foregroundStyle(hasTask ? Color.secondary : Color.secondary.opacity(0.55))
+                    .foregroundStyle(hasTask ? taskAccentColor : Color.secondary.opacity(0.55))
+                    .lineLimit(hasTask ? 2 : 1)
+                    .truncationMode(.tail)
                 if device.isAnomaly, let detail = anomalyDetail, !detail.isEmpty {
                     Text(detail)
                         .font(.caption)
@@ -215,6 +219,12 @@ private struct DeviceRow: View {
 
     private var hasTask: Bool {
         task.map { !$0.isEmpty } ?? false
+    }
+
+    private var taskAccentColor: Color {
+        colorScheme == .dark
+            ? Color(red: 0.78, green: 0.68, blue: 0.84)
+            : Color(red: 0.40, green: 0.31, blue: 0.46)
     }
 
     private var statusBadge: some View {
