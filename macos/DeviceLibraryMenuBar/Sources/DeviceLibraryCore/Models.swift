@@ -45,6 +45,7 @@ public struct Device: Decodable, Equatable, Identifiable {
     public let kind: String
     public let alias: String
     public let state: String
+    public let task: String?
     public let fence: Int?
     public let spec: [String: JSONValue]?
     public let observation: Observation?
@@ -103,6 +104,15 @@ public extension Sequence where Element == Claim {
     /// First non-empty borrower purpose label among claims on the device.
     func task(forDevice id: String) -> String? {
         first(where: { $0.device == id && !($0.task ?? "").isEmpty })?.task
+    }
+}
+
+public extension Device {
+    /// The device-record task is authoritative; claims keep older coordinators
+    /// and emulator responses readable while they transition to device tasks.
+    func borrowTask(fallbackClaims claims: [Claim]) -> String? {
+        if let task, !task.isEmpty { return task }
+        return claims.task(forDevice: id)
     }
 }
 
@@ -188,6 +198,9 @@ public struct DeviceSnapshot: Equatable {
 
     /// The borrower purpose label (正在做啥) claimed for the device.
     public func task(forDevice id: String) -> String? {
-        claims.task(forDevice: id)
+        guard let device = devices.first(where: { $0.id == id }) else {
+            return claims.task(forDevice: id)
+        }
+        return device.borrowTask(fallbackClaims: claims)
     }
 }

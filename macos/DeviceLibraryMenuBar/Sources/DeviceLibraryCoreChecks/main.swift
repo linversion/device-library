@@ -91,6 +91,19 @@ let devicesListFixture = """
           "remedy": "Stop all direct actions/streams, return the lease with --stopped.",
           "reclaim": null
         }
+      },
+      {
+        "id": "pixel-7",
+        "kind": "physical",
+        "alias": "Pixel 7",
+        "spec": {"hardware_serial": "fixture-pixel", "model": "Pixel 7", "serials": ["fixture-pixel"]},
+        "state": "loaned",
+        "fence": 7,
+        "observation": {"online": true, "serial": "fixture-pixel", "transport": "1", "identity": "fixture-pixel"},
+        "observed": 1795611255.746700,
+        "version": 7,
+        "task": "Play Mahjong original mode through the end of level 6 on Pixel 7",
+        "attention": null
       }
     ],
     "claims": [
@@ -131,7 +144,7 @@ do {
     runner.responses = [FakeRunner.json(devicesListFixture)]
     let payload = try makeClient(runner).devices()
     check(payload.inventoryComplete == true, "devices list: inventory_complete parsed")
-    check(payload.devices.count == 2, "devices list: two devices parsed")
+    check(payload.devices.count == 3, "devices list: three devices parsed")
     let healthy = payload.devices[0]
     check(healthy.alias == "AOSP_ROOT_API35" && healthy.state == "available" && !healthy.isAnomaly,
           "devices list: healthy device classified")
@@ -141,6 +154,24 @@ do {
     check(broken.anomalyReason == "borrower_process_exited", "devices list: anomaly reason surfaced")
     check(broken.attention?.borrower == "alice", "devices list: attention borrower parsed")
     check(broken.observation?.serial == "emulator-5554", "devices list: serial parsed")
+    let physical = payload.devices[2]
+    let physicalTask = "Play Mahjong original mode through the end of level 6 on Pixel 7"
+    check(physical.kind == "physical" && physical.task == physicalTask,
+          "devices list: physical device task parsed")
+    check(physical.borrowTask(fallbackClaims: payload.claims) == physicalTask,
+          "menu task lookup: device task used when no claim exists")
+    check(broken.borrowTask(fallbackClaims: payload.claims) == "checkout-test",
+          "menu task lookup: emulator claim remains the fallback")
+    let preferredDevice = try JSONDecoder().decode(Device.self, from: Data(
+        #"{"id":"preferred","kind":"physical","alias":"Pixel 7","state":"loaned","task":"device task"}"#.utf8))
+    let legacyClaim = try JSONDecoder().decode(Claim.self, from: Data(
+        #"{"key":"legacy","device":"preferred","state":"live","task":"claim task"}"#.utf8))
+    check(preferredDevice.borrowTask(fallbackClaims: [legacyClaim]) == "device task",
+          "menu task lookup: device task takes precedence over claim")
+    let blankDeviceTask = try JSONDecoder().decode(Device.self, from: Data(
+        #"{"id":"preferred","kind":"physical","alias":"Pixel 7","state":"loaned","task":""}"#.utf8))
+    check(blankDeviceTask.borrowTask(fallbackClaims: [legacyClaim]) == "claim task",
+          "menu task lookup: blank device task falls back to claim")
     check(payload.claims.count == 2, "devices list: claims parsed")
     check(payload.claims[0].task == "checkout-test", "devices list: claim task label parsed")
     check(payload.claims[1].task == "", "devices list: unlabeled claim task parsed as empty")
@@ -188,7 +219,9 @@ do {
     runner.responses = [FakeRunner.json(devicesListFixture), FakeRunner.json(doctorFixture)]
     let snapshot = try makeClient(runner).snapshot()
     check(snapshot.task(forDevice: "13a6744c1152447da5e495f87c8ae4b7") == "checkout-test",
-          "snapshot: task label carried through to the read model")
+          "snapshot: emulator claim task carried through as fallback")
+    check(snapshot.task(forDevice: "pixel-7") == "Play Mahjong original mode through the end of level 6 on Pixel 7",
+          "snapshot: physical device task takes precedence")
     check(snapshot.task(forDevice: "4d39988de0e84d9dba565b2482a6033d") == nil,
           "snapshot: unlabeled device reads as no task (menu shows 未标注)")
 } catch {

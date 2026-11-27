@@ -122,6 +122,30 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(self.lib.request(rs[3]['id'])['state'],'active')
         self.assertEqual(self.lib.count_claims(),3)
 
+    def test_devices_include_only_nonempty_task_from_open_lease(self):
+        device = self.lib.register('physical', 'Pixel 7', {
+            'hardware_serial': 'pixel', 'model': 'Pixel 7', 'serials': ['pixel']})
+        self.fixture.write_text(json.dumps({'devices': {device['id']: {
+            'online': True, 'serial': 'pixel', 'transport': '1', 'identity': 'pixel'}}}))
+        self.lib.reconcile()
+        self.assertNotIn('task', self.lib.devices()[0])
+
+        task = 'Play Mahjong original mode through the end of level 6 on Pixel 7'
+        loan = self.borrow('physical-task', kind='physical', task=task)
+        self.assertEqual(loan['state'], 'active')
+        listed = next(d for d in self.lib.devices() if d['id'] == device['id'])
+        self.assertEqual(listed['task'], task)
+        self.assertEqual(self.lib.claims(), [])
+
+        self.close(loan['lease']['id'])
+        listed = next(d for d in self.lib.devices() if d['id'] == device['id'])
+        self.assertNotIn('task', listed)
+
+        unlabeled = self.borrow('physical-empty-task', kind='physical', task='')
+        self.assertEqual(unlabeled['state'], 'active')
+        listed = next(d for d in self.lib.devices() if d['id'] == device['id'])
+        self.assertNotIn('task', listed)
+
     def test_claims_and_lease_show_carry_borrow_task_label(self):
         d1=self.emulator('A');d2=self.emulator('B')
         labeled=self.borrow('labeled',task='checkout-device')
@@ -1471,6 +1495,31 @@ class SocketTests(unittest.TestCase):
         self.assertEqual(by_device.get(lease['device']),'Verify the menu bar task label.')
         shown=self.cli('lease','show',lease['id'],credential=credential)[1]['result']
         self.assertEqual(shown['task'],'Verify the menu bar task label.')
+
+    def test_cli_devices_list_exposes_physical_lease_task_on_device(self):
+        admin=(self.runtime/'operator.credential').read_text()
+        task='Play Mahjong original mode through the end of level 6 on Pixel 7'
+        spec={'hardware_serial':'pixel','model':'Pixel 7','serials':['pixel']}
+        device=self.rpc('register',{'kind':'physical','alias':'Pixel 7','spec':spec},admin)['result']
+        self.fixture.write_text(json.dumps({'devices':{device['id']:{
+            'online':True,'serial':'pixel','transport':'1','identity':'pixel'}}}))
+        self.rpc('reconcile',token=admin)
+        inventory=self.rpc('devices')['result']
+        listed=next(d for d in inventory['devices'] if d['id']==device['id'])
+        self.assertNotIn('task',listed)
+
+        credential=self.root/'physical-borrower.token'
+        code,out=self.cli('borrow','--kind','physical','--borrower','b','--session','s',
+                          '--request-key','physical-task','--owner-pid',str(os.getpid()),
+                          '--wait','3','--task',task,credential=credential)
+        self.assertEqual(code,0,out)
+        for _ in range(60):
+            inventory=self.rpc('devices')['result']
+            listed=next(d for d in inventory['devices'] if d['id']==device['id'])
+            if listed.get('task')==task:break
+            time.sleep(.1)
+        self.assertEqual(listed.get('task'),task)
+        self.assertEqual(inventory['claims'],[])
 
     def test_cli_real_owner_exit_automatically_returns_emulator(self):
         admin=(self.runtime/'operator.credential').read_text()

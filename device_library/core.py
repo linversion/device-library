@@ -236,8 +236,15 @@ class Library:
         return d
 
     def devices(self):
-        return [{**self.unpack(r), "attention": self._attention(r["id"])}
-                for r in self.db.execute("SELECT * FROM devices ORDER BY alias,id")]
+        devices = []
+        for row in self.db.execute("SELECT * FROM devices ORDER BY alias,id"):
+            device = self.unpack(row)
+            task = self._device_task(device["id"])
+            if task:
+                device["task"] = task
+            device["attention"] = self._attention(device["id"])
+            devices.append(device)
+        return devices
 
     def claims(self):
         # Every claim carries the borrower task label of the active lease on

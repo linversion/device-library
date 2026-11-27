@@ -53,11 +53,10 @@ final class DeviceViewModel: ObservableObject {
         visibleDevices.filter(\.isAnomaly)
     }
 
-    /// The borrower purpose label (借用时填的 --task) claimed for this
-    /// device; nil when the loan carried no label or the device is not
-    /// claimed.
+    /// The borrower purpose label (借用时填的 --task) reported for this
+    /// device, falling back to a claim for older coordinator responses.
     func task(for device: Device) -> String? {
-        claims.task(forDevice: device.id)
+        device.borrowTask(fallbackClaims: claims)
     }
 
     var serviceDegraded: Bool {
