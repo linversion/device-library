@@ -302,36 +302,29 @@ class AndroidAdapter:
                     capacity_errors.append(reason)
                     launch_observations[d["id"]] = {"trusted": False, "launch_state": "unknown", "reason": reason}
                     continue
-                if process["port_error"]:
-                    reason = "startup emulator console port cannot be proven"
-                    capacity_errors.append(reason)
-                    launch_observations[d["id"]] = {"trusted": False, "launch_state": "unknown", "reason": reason}
-                    continue
+                # The launch id already proves which process this borrow started.
+                # A console port is only used to attach adb once a transport exists;
+                # its absence while booting is not a failure.
+                linked = []
                 try:
                     listening_ports = self._listening_console_ports(process["pid"], run)
-                except (ObservationError, OSError, ValueError):
-                    listening_ports = set()
-                try:
                     console_port = self._select_startup_console_port(
                         process["port"], listening_ports, emulator_transports)
-                except ObservationError:
-                    reason = "startup emulator console port cannot be proven"
-                    capacity_errors.append(reason)
-                    launch_observations[d["id"]] = {"trusted": False, "launch_state": "unknown", "reason": reason}
-                    continue
-                linked = [entry for entry in emulator_transports
-                          if serial_port(entry["serial"]) == console_port]
-                if len(linked) > 1:
-                    reason = "startup emulator console port is ambiguous"
-                    capacity_errors.append(reason)
-                    launch_observations[d["id"]] = {"trusted": False, "launch_state": "unknown", "reason": reason}
-                    continue
-                if linked and linked[0]["serial"] != "emulator-" + str(console_port):
-                    reason = "startup emulator console port cannot be proven"
-                    capacity_errors.append(reason)
-                    launch_observations[d["id"]] = {"trusted": False, "launch_state": "unknown", "reason": reason}
-                    continue
-                entry = dict(linked[0]) if linked else {"online": False}
+                except (ObservationError, OSError, ValueError):
+                    console_port = None
+                if console_port is not None:
+                    linked = [entry for entry in emulator_transports
+                              if serial_port(entry["serial"]) == console_port]
+                entry = dict(linked[0]) if len(linked) == 1 else {"online": False}
+                if len(linked) == 1:
+                    # This launch owns the transport, even while it is still offline.
+                    transport_errors.pop(linked[0]["serial"], None)
+                else:
+                    # No port match. Offline emulator transports that report no
+                    # name yet belong to a booting process, not the whole pool.
+                    for item in emulator_transports:
+                        if not item.get("online"):
+                            transport_errors.pop(item["serial"], None)
                 if linked:
                     serial = entry["serial"]
                     transport_error = transport_errors.pop(serial, None)

@@ -10,30 +10,15 @@ struct MenuContentView: View {
             header
             Divider()
             deviceList
+            if let device = model.reconcileCandidate {
+                Divider()
+                reconcileConfirm(device)
+            }
             Divider()
             footer
         }
         .frame(width: 400)
         .task { model.start() }
-        .confirmationDialog(
-            "确认解除异常?",
-            isPresented: Binding(
-                get: { model.reconcileCandidate != nil },
-                set: { if !$0 { model.reconcileCandidate = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            if let device = model.reconcileCandidate {
-                Button("确认解除「\(device.alias)」的异常状态") {
-                    Task { await model.confirmReconcile(device) }
-                }
-                Button("取消", role: .cancel) { model.reconcileCandidate = nil }
-            }
-        } message: {
-            if let device = model.reconcileCandidate {
-                Text("将调用 device-library reconcile 并附带两项操作员确认:旧客户端已停止、旧协调操作已结束。请确认该设备(\(device.alias))上没有仍在运行的操作。")
-            }
-        }
     }
 
     // MARK: - Header
@@ -130,6 +115,30 @@ struct MenuContentView: View {
         .padding(16)
     }
 
+    private func reconcileConfirm(_ device: Device) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("确认解除「\(device.alias)」的异常状态?")
+                .font(.caption.weight(.semibold))
+            Text("将附带两项确认:旧客户端已停止、旧协调操作已结束。请确认该设备上没有仍在运行的操作。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button("取消") { model.reconcileCandidate = nil }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                Button("确认解除") {
+                    let target = device
+                    model.reconcileCandidate = nil
+                    Task { await model.confirmReconcile(target) }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+        }
+        .padding(12)
+    }
+
     // MARK: - Footer
 
     private var footer: some View {
@@ -183,6 +192,8 @@ private struct DeviceRow: View {
                     .foregroundStyle(hasTask ? taskAccentColor : Color.secondary.opacity(0.55))
                     .lineLimit(hasTask ? 2 : 1)
                     .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 280, alignment: .leading)
                 if device.isAnomaly, let detail = anomalyDetail, !detail.isEmpty {
                     Text(detail)
                         .font(.caption)

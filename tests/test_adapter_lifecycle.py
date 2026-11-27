@@ -164,19 +164,24 @@ class AdapterLifecycleTests(unittest.TestCase):
         self.assertEqual(request['state'], 'active')
         self.assertEqual(request['selector']['serial'], 'emulator-5554')
 
-    def test_startup_without_listener_does_not_lend(self):
+    def test_startup_without_listener_still_waits_for_boot(self):
         self.command_port_args = ''
         self.listener_ports = []
-        self.assert_startup_console_port_unproven()
+        request = self.borrow()
+        self.assertEqual(request['state'], 'active')
+        self.assertNotIn('startup emulator console port cannot be proven',
+                         self.lib._isolated_devices.values())
 
-    def test_startup_with_unmatched_even_listeners_does_not_lend(self):
+    def test_startup_with_unmatched_even_listeners_still_waits_for_boot(self):
         self.command_port_args = ''
         self.listener_ports = [8554, 8556]
-        self.assert_startup_console_port_unproven()
+        request = self.borrow()
+        self.assertEqual(request['state'], 'active')
 
-    def test_startup_command_port_conflict_does_not_lend(self):
+    def test_startup_command_port_conflict_still_waits_for_boot(self):
         self.command_port_args = '-port 5556'
-        self.assert_startup_console_port_unproven()
+        request = self.borrow()
+        self.assertEqual(request['state'], 'active')
 
     def test_startup_duplicate_transport_does_not_lend(self):
         self.duplicate_transport = True
@@ -291,25 +296,28 @@ class AdapterLifecycleTests(unittest.TestCase):
         self.assertEqual(target['serial'], 'emulator-5554')
         self.assertTrue(target['booting'])
 
-    def test_launch_without_listener_or_with_multiple_ports_is_untrusted(self):
+    def test_launch_without_listener_or_with_unmatched_ports_stays_booting(self):
         self.command_port_args = ''
         for ports in ([], [8554, 8556]):
             with self.subTest(ports=ports):
                 self.listener_ports = ports
                 observation = self._launch_observation('emulator-5554 offline transport_id:1')
-                self.assertFalse(observation['capacity_trusted'])
-                self.assertIn('startup emulator console port cannot be proven',
-                              observation['capacity_errors'])
+                self.assertTrue(observation['capacity_trusted'], observation['capacity_errors'])
+                target = observation['devices'][self.device['id']]
+                self.assertEqual(target['launch_state'], 'associated')
+                self.assertTrue(target['booting'])
+                self.assertNotIn('serial', target)
 
-    def test_launch_two_listener_ports_with_matching_transports_is_untrusted(self):
+    def test_launch_two_listener_ports_with_matching_transports_stays_booting(self):
         self.command_port_args = ''
         self.listener_ports = [5554, 8554]
         observation = self._launch_observation(
             'emulator-5554 offline transport_id:1\n'
             'emulator-8554 offline transport_id:2')
-        self.assertFalse(observation['capacity_trusted'])
-        self.assertIn('startup emulator console port cannot be proven',
-                      observation['capacity_errors'])
+        self.assertTrue(observation['capacity_trusted'], observation['capacity_errors'])
+        target = observation['devices'][self.device['id']]
+        self.assertTrue(target['booting'])
+        self.assertNotIn('serial', target)
 
     def test_launch_without_adb_transport_uses_default_console_port(self):
         self.command_port_args = ''
@@ -323,16 +331,18 @@ class AdapterLifecycleTests(unittest.TestCase):
         self.command_port_args = ''
         self.listener_ports = [5554, 5555, 8554]
         observation = self._launch_observation('emulator-5555 offline transport_id:1')
-        self.assertFalse(observation['capacity_trusted'])
-        self.assertIn('startup emulator console port cannot be proven',
-                      observation['capacity_errors'])
+        self.assertTrue(observation['capacity_trusted'], observation['capacity_errors'])
+        target = observation['devices'][self.device['id']]
+        self.assertTrue(target['booting'])
+        self.assertNotIn('serial', target)
 
-    def test_launch_command_port_must_match_listener(self):
+    def test_launch_command_port_mismatch_does_not_fail_the_boot(self):
         self.command_port_args = '-port 5556'
         observation = self._launch_observation('emulator-5554 offline transport_id:1')
-        self.assertFalse(observation['capacity_trusted'])
-        self.assertIn('startup emulator console port cannot be proven',
-                      observation['capacity_errors'])
+        self.assertTrue(observation['capacity_trusted'], observation['capacity_errors'])
+        target = observation['devices'][self.device['id']]
+        self.assertTrue(target['booting'])
+        self.assertNotIn('serial', target)
 
     def test_launch_ports_uses_console_port_and_duplicate_transports_fail(self):
         self.command_port_args = '-ports 5554,5555'
