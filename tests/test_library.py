@@ -83,6 +83,33 @@ class CoreTests(unittest.TestCase):
         h = self.lib.return_lease(lease, self.token, 'done')
         return self.lib.acknowledge(h['id'], self.token, 'stopped')
 
+    def quarantined_operation(self, state='unknown', age=0, *, online=False,
+                              process=False, identity=None, name='stale-AVD'):
+        d = self.emulator(name)
+        registered_identity = d['spec']['avd_identity']
+        identity = registered_identity if identity is None else identity
+        serial = 'emulator-' + d['id'][:6]
+        initial = {'devices': {d['id']: {'online': True, 'serial': serial,
+                                         'transport': '1', 'identity': registered_identity}},
+                   'instances': [{'key': serial, 'serial': serial, 'device_id': d['id'],
+                                  'avd': name}]}
+        self.fixture.write_text(json.dumps(initial))
+        self.lib.reconcile()
+        self.lib.db.execute("UPDATE devices SET state='quarantined' WHERE id=?", (d['id'],))
+        current = {'devices': {d['id']: {'online': online, 'identity': identity}},
+                   'instances': []}
+        if online or process:
+            current['instances'] = [{'key': serial, 'serial': serial,
+                                     'device_id': d['id'], 'avd': name}]
+        if online:
+            current['devices'][d['id']].update(serial=serial, transport='1')
+        self.fixture.write_text(json.dumps(current))
+        with self.lib.tx():
+            operation = self.lib._operation(self.lib.device(d['id']), None, 'prepare')
+            self.lib.db.execute('UPDATE operations SET state=?,created=? WHERE id=?',
+                                (state, self.wall-age, operation))
+        return d, operation
+
     def test_capacity_fifo_earliest_satisfiable_and_foreign(self):
         for n in range(4): self.emulator(str(n), api=35)
         rs = [self.borrow(str(n)) for n in range(4)]
@@ -820,6 +847,85 @@ class CoreTests(unittest.TestCase):
         self.lib.db.execute("UPDATE devices SET state='quarantined'")
         self.assertEqual(self.lib.operator_reconcile(d['id'],'observe only')['state'],'quarantined')
         self.assertEqual(self.lib.operator_reconcile(d['id'],'owner stopped',stopped=True)['state'],'available')
+
+    def test_reconcile_ignores_stale_unknown_only_after_two_trusted_offline_observations(self):
+        d, operation = self.quarantined_operation(
+            age=24*60*60+1, name='stale-safe-AVD')
+        original_observe = self.adapter.observe
+        observations = []
+        def counted_observe(devices):
+            observations.append(None)
+            return original_observe(devices)
+        self.adapter.observe = counted_observe
+
+        result = self.lib.operator_reconcile(d['id'], 'confirmed stopped', stopped=True)
+
+        self.assertEqual(result['state'], 'available')
+        self.assertEqual(len(observations), 2)
+        self.assertEqual(self.lib.db.execute('SELECT state FROM operations WHERE id=?',
+                                             (operation,)).fetchone()[0], 'unknown')
+
+    def test_reconcile_keeps_fresh_unknown_blocking_when_offline(self):
+        d, _ = self.quarantined_operation(age=24*60*60-1, name='fresh-unknown-AVD')
+        result = self.lib.operator_reconcile(d['id'], 'confirmed stopped', stopped=True)
+        self.assertEqual(result['state'], 'quarantined')
+
+    def test_reconcile_keeps_stale_unknown_blocking_while_device_is_online(self):
+        d, _ = self.quarantined_operation(
+            age=24*60*60+1, online=True, name='online-unknown-AVD')
+        result = self.lib.operator_reconcile(d['id'], 'confirmed stopped', stopped=True)
+        self.assertEqual(result['state'], 'quarantined')
+
+    def test_reconcile_keeps_stale_unknown_blocking_when_avd_process_remains(self):
+        d, _ = self.quarantined_operation(
+            age=24*60*60+1, process=True, name='running-unknown-AVD')
+        result = self.lib.operator_reconcile(d['id'], 'confirmed stopped', stopped=True)
+        self.assertEqual(result['state'], 'quarantined')
+
+    def test_reconcile_keeps_stale_unknown_blocking_when_identity_changes(self):
+        d, _ = self.quarantined_operation(
+            age=24*60*60+1, identity='replacement-identity',
+            name='changed-unknown-AVD')
+        result = self.lib.operator_reconcile(d['id'], 'confirmed stopped', stopped=True)
+        self.assertEqual(result['state'], 'quarantined')
+
+    def test_reconcile_keeps_stale_unknown_blocking_with_uncertain_occupancy(self):
+        d, _ = self.quarantined_operation(
+            age=24*60*60+1, name='uncertain-unknown-AVD')
+        self.lib.db.execute("INSERT INTO claims VALUES(?,?,?,NULL)",
+                            ('unattributed-instance', d['id'], 'uncertain'))
+        result = self.lib.operator_reconcile(d['id'], 'confirmed stopped', stopped=True)
+        self.assertEqual(result['state'], 'quarantined')
+
+    def test_reconcile_keeps_stale_unknown_blocking_while_lease_is_open(self):
+        d = self.emulator('open-lease-AVD')
+        loan = self.borrow('open-lease')
+        self.lib.db.execute("UPDATE devices SET state='quarantined' WHERE id=?", (d['id'],))
+        with self.lib.tx():
+            operation = self.lib._operation(self.lib.device(d['id']),
+                self.lib.db.execute('SELECT * FROM leases WHERE id=?',
+                                    (loan['lease']['id'],)).fetchone(), 'prepare')
+            self.lib.db.execute("UPDATE operations SET state='unknown',created=? WHERE id=?",
+                                (self.wall-24*60*60-1, operation))
+        self.fixture.write_text(json.dumps({'devices': {d['id']: {
+            'online': False, 'identity': d['spec']['avd_identity']}}, 'instances': []}))
+
+        result = self.lib.operator_reconcile(d['id'], 'confirmed stopped', stopped=True)
+
+        self.assertEqual(result['state'], 'quarantined')
+
+    def test_reconcile_never_ignores_prepared_running_or_waiting_operations(self):
+        for state in ('prepared', 'running', 'waiting'):
+            with self.subTest(state=state):
+                d, _ = self.quarantined_operation(
+                    state=state, age=24*60*60+1, name='blocking-'+state+'-AVD')
+                if state == 'running':
+                    with self.assertRaisesRegex(Fault, 'device_operation_in_progress'):
+                        self.lib.operator_reconcile(d['id'], 'confirmed stopped', stopped=True)
+                    self.assertEqual(self.lib.device(d['id'])['state'], 'quarantined')
+                else:
+                    result = self.lib.operator_reconcile(d['id'], 'confirmed stopped', stopped=True)
+                    self.assertEqual(result['state'], 'quarantined')
 
     def test_cancel_while_start_blocked_is_responsive_and_never_grants(self):
         self.emulator();entered=threading.Event();release=threading.Event();original=self.adapter.start

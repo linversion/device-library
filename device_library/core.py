@@ -21,6 +21,9 @@ from . import process
 SCHEMA = 1
 POLICY = "cooperative-v1"
 TTL = 1800
+# Give abandoned unknown operations a full day to resolve before considering
+# the narrowly verified offline-emulator exception during operator reconcile.
+STALE_UNKNOWN_OPERATION_SECONDS = 24 * 60 * 60
 MAX_LEASE = 7200
 EMULATOR_RETENTION_SECONDS = 30 * 60
 DEFAULT_EMULATOR_CAPACITY = 3
@@ -1927,6 +1930,58 @@ class Library:
                        payload={**result, "actor": {"uid": os.getuid(), "role": "operator"}})
         return self.unpack(self.db.execute("SELECT * FROM operations WHERE id=?", (operation,)).fetchone())
 
+    def _stale_unknown_operations_safe_to_ignore(self, device, baseline_observation):
+        """Return stale unknown operation IDs after two safe offline observations.
+
+        This exception applies only to an emulator with a trusted, stable AVD
+        identity, no open lease or uncertain occupancy, and no matching AVD in
+        the trusted process inventory. The first observation was just applied
+        by operator_reconcile; take a second one here to require consecutive
+        evidence before ignoring an old unknown operation.
+        """
+        if device["kind"] != "emulator":
+            return set()
+        identity = baseline_observation.get("identity")
+        if not identity or identity != device["spec"].get("avd_identity"):
+            return set()
+        stale = self.db.execute("""SELECT id,created FROM operations WHERE device=? AND state='unknown'
+            AND created<? ORDER BY created""", (device["id"], self.wall()-STALE_UNKNOWN_OPERATION_SECONDS)).fetchall()
+        if not stale:
+            return set()
+        stale_ids = {row["id"] for row in stale}
+
+        def safe_observation():
+            current = self.device(device["id"])
+            observation = current["observation"]
+            if (not self.complete or not self.capacity_trusted or
+                    self._isolated_devices.get(device["id"]) is not None or
+                    observation.get("online") is not False or
+                    observation.get("identity") != identity):
+                return False
+            avd_name = current["spec"].get("avd_name")
+            if any(instance.get("device_id") == device["id"] or
+                   instance.get("avd") == avd_name
+                   for instance in self._last_instances):
+                return False
+            if self.db.execute("SELECT 1 FROM leases WHERE device=? AND state!='closed'", (device["id"],)).fetchone():
+                return False
+            if self.db.execute("SELECT 1 FROM claims WHERE device=? AND state!='live'", (device["id"],)).fetchone():
+                return False
+            return True
+
+        # The caller has just applied the first fresh observation.
+        if not safe_observation():
+            return set()
+        second = self.reconcile()
+        if not second.get("capacity_trusted", second.get("complete") is True) or not safe_observation():
+            return set()
+        # Re-read after observing so concurrent ledger changes cannot turn a
+        # formerly eligible operation into an ignored active operation.
+        cutoff = self.wall()-STALE_UNKNOWN_OPERATION_SECONDS
+        current = self.db.execute("""SELECT id,created FROM operations WHERE device=? AND state='unknown'
+            AND created<? ORDER BY created""", (device["id"], cutoff)).fetchall()
+        return stale_ids & {row["id"] for row in current}
+
     def operator_reconcile(self, device, reason, stopped=False, operations_ended=False):
         if not reason:
             raise Fault("reconciliation_reason_required")
@@ -1934,6 +1989,7 @@ class Library:
             raise Fault("retired_registration_requires_new_device_id", 5)
         if self.db.execute("SELECT 1 FROM operations WHERE device=? AND (state='running' OR (kind='auto-reclaim' AND state='waiting'))", (device,)).fetchone():
             raise Fault("device_operation_in_progress", 5)
+        baseline_observation = dict(self.device(device)["observation"])
         result = self.reconcile()
         if not self.complete:
             return result
@@ -1967,7 +2023,11 @@ class Library:
             op = self.db.execute("SELECT * FROM operations WHERE id=?", (opid,)).fetchone()
             return self._finish_return(l, h, op)
         if not l:
-            pending = self.db.execute("SELECT 1 FROM operations WHERE device=? AND state='unknown'", (device,)).fetchone()
+            stale_unknowns = self._stale_unknown_operations_safe_to_ignore(
+                self.device(device), baseline_observation)
+            pending = [row for row in self.db.execute("""SELECT id,state FROM operations WHERE device=?
+                AND state IN ('prepared','running','waiting','unknown')""", (device,)).fetchall()
+                if row["id"] not in stale_unknowns]
             if not pending and (self.device(device)["state"] != "quarantined" or stopped):
                 d = self.device(device)
                 with self.tx():
