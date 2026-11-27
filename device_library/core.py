@@ -1956,6 +1956,7 @@ class Library:
             if (not self.complete or not self.capacity_trusted or
                     self._isolated_devices.get(device["id"]) is not None or
                     observation.get("online") is not False or
+                    observation.get("booting") is True or
                     observation.get("identity") != identity):
                 return False
             avd_name = current["spec"].get("avd_name")

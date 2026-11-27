@@ -84,7 +84,8 @@ class CoreTests(unittest.TestCase):
         return self.lib.acknowledge(h['id'], self.token, 'stopped')
 
     def quarantined_operation(self, state='unknown', age=0, *, online=False,
-                              process=False, identity=None, name='stale-AVD'):
+                              process=False, booting=False, identity=None,
+                              name='stale-AVD'):
         d = self.emulator(name)
         registered_identity = d['spec']['avd_identity']
         identity = registered_identity if identity is None else identity
@@ -98,6 +99,8 @@ class CoreTests(unittest.TestCase):
         self.lib.db.execute("UPDATE devices SET state='quarantined' WHERE id=?", (d['id'],))
         current = {'devices': {d['id']: {'online': online, 'identity': identity}},
                    'instances': []}
+        if booting:
+            current['devices'][d['id']]['booting'] = True
         if online or process:
             current['instances'] = [{'key': serial, 'serial': serial,
                                      'device_id': d['id'], 'avd': name}]
@@ -879,6 +882,12 @@ class CoreTests(unittest.TestCase):
     def test_reconcile_keeps_stale_unknown_blocking_when_avd_process_remains(self):
         d, _ = self.quarantined_operation(
             age=24*60*60+1, process=True, name='running-unknown-AVD')
+        result = self.lib.operator_reconcile(d['id'], 'confirmed stopped', stopped=True)
+        self.assertEqual(result['state'], 'quarantined')
+
+    def test_reconcile_keeps_stale_unknown_blocking_while_device_is_booting(self):
+        d, _ = self.quarantined_operation(
+            age=24*60*60+1, booting=True, name='booting-unknown-AVD')
         result = self.lib.operator_reconcile(d['id'], 'confirmed stopped', stopped=True)
         self.assertEqual(result['state'], 'quarantined')
 
