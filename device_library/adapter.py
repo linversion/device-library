@@ -161,6 +161,25 @@ class AndroidAdapter:
                 ports.add(port)
         return ports
 
+    @staticmethod
+    def _select_startup_console_port(command_port, listening_ports,
+                                     emulator_transports):
+        if command_port is not None:
+            if command_port not in listening_ports:
+                raise ObservationError("startup emulator console port cannot be proven")
+            return command_port
+
+        matches = []
+        for entry in emulator_transports:
+            match = re.fullmatch(r"emulator-(\d+)", entry["serial"] or "")
+            if match and int(match.group(1)) in listening_ports:
+                matches.append(int(match.group(1)))
+        if len(matches) == 1:
+            return matches[0]
+        if not emulator_transports and 5554 in listening_ports:
+            return 5554
+        raise ObservationError("startup emulator console port cannot be proven")
+
     def adb_target(self, serial, *args, timeout=90):
         if not serial or serial.startswith("-"):
             raise ObservationError("invalid explicit serial")
@@ -292,14 +311,14 @@ class AndroidAdapter:
                     listening_ports = self._listening_console_ports(process["pid"], run)
                 except (ObservationError, OSError, ValueError):
                     listening_ports = set()
-                if (len(listening_ports) != 1 or
-                        (process["port"] is not None and
-                         process["port"] != next(iter(listening_ports), None))):
+                try:
+                    console_port = self._select_startup_console_port(
+                        process["port"], listening_ports, emulator_transports)
+                except ObservationError:
                     reason = "startup emulator console port cannot be proven"
                     capacity_errors.append(reason)
                     launch_observations[d["id"]] = {"trusted": False, "launch_state": "unknown", "reason": reason}
                     continue
-                console_port = next(iter(listening_ports))
                 linked = [entry for entry in emulator_transports
                           if serial_port(entry["serial"]) == console_port]
                 if len(linked) > 1:

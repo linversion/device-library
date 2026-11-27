@@ -149,6 +149,7 @@ class AdapterLifecycleTests(unittest.TestCase):
 
     def test_startup_without_port_flag_uses_listener_and_continues_boot_wait(self):
         self.command_port_args = ''
+        self.listener_ports = [5554, 5555, 8554, 57131, 57132, 57174]
         request = self.borrow()
         self.assertEqual(request['state'], 'active')
         self.assertEqual(request['selector']['serial'], 'emulator-5554')
@@ -156,14 +157,21 @@ class AdapterLifecycleTests(unittest.TestCase):
                                      'getprop', 'sys.boot_completed']
                             for args in self.calls))
 
+    def test_startup_explicit_port_selects_it_among_multiple_listeners(self):
+        self.command_port_args = '-port 5554'
+        self.listener_ports = [5554, 8554]
+        request = self.borrow()
+        self.assertEqual(request['state'], 'active')
+        self.assertEqual(request['selector']['serial'], 'emulator-5554')
+
     def test_startup_without_listener_does_not_lend(self):
         self.command_port_args = ''
         self.listener_ports = []
         self.assert_startup_console_port_unproven()
 
-    def test_startup_with_multiple_even_listeners_does_not_lend(self):
+    def test_startup_with_unmatched_even_listeners_does_not_lend(self):
         self.command_port_args = ''
-        self.listener_ports = [5554, 5556]
+        self.listener_ports = [8554, 8556]
         self.assert_startup_console_port_unproven()
 
     def test_startup_command_port_conflict_does_not_lend(self):
@@ -276,6 +284,7 @@ class AdapterLifecycleTests(unittest.TestCase):
 
     def test_launch_without_command_port_uses_local_listener_and_serial(self):
         self.command_port_args = ''
+        self.listener_ports = [5554, 5555, 8554, 57131, 57132, 57174]
         observation = self._launch_observation('emulator-5554 offline transport_id:1')
         self.assertTrue(observation['capacity_trusted'], observation['capacity_errors'])
         target = observation['devices'][self.device['id']]
@@ -284,13 +293,39 @@ class AdapterLifecycleTests(unittest.TestCase):
 
     def test_launch_without_listener_or_with_multiple_ports_is_untrusted(self):
         self.command_port_args = ''
-        for ports in ([], [5554, 5556]):
+        for ports in ([], [8554, 8556]):
             with self.subTest(ports=ports):
                 self.listener_ports = ports
                 observation = self._launch_observation('emulator-5554 offline transport_id:1')
                 self.assertFalse(observation['capacity_trusted'])
                 self.assertIn('startup emulator console port cannot be proven',
                               observation['capacity_errors'])
+
+    def test_launch_two_listener_ports_with_matching_transports_is_untrusted(self):
+        self.command_port_args = ''
+        self.listener_ports = [5554, 8554]
+        observation = self._launch_observation(
+            'emulator-5554 offline transport_id:1\n'
+            'emulator-8554 offline transport_id:2')
+        self.assertFalse(observation['capacity_trusted'])
+        self.assertIn('startup emulator console port cannot be proven',
+                      observation['capacity_errors'])
+
+    def test_launch_without_adb_transport_uses_default_console_port(self):
+        self.command_port_args = ''
+        self.listener_ports = [5554, 8554]
+        observation = self._launch_observation('')
+        self.assertTrue(observation['capacity_trusted'], observation['capacity_errors'])
+        target = observation['devices'][self.device['id']]
+        self.assertTrue(target['booting'])
+
+    def test_launch_does_not_treat_odd_adb_port_as_console_port(self):
+        self.command_port_args = ''
+        self.listener_ports = [5554, 5555, 8554]
+        observation = self._launch_observation('emulator-5555 offline transport_id:1')
+        self.assertFalse(observation['capacity_trusted'])
+        self.assertIn('startup emulator console port cannot be proven',
+                      observation['capacity_errors'])
 
     def test_launch_command_port_must_match_listener(self):
         self.command_port_args = '-port 5556'
