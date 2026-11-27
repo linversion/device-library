@@ -118,7 +118,7 @@ and `request show` keep reporting the original device ID.
 
 ## Reconcile: releasing quarantine
 
-For abandoned/restored ownership, first verify all old direct actions and coordinator subprocesses have ended, then explicitly attest:
+For cases that still require operator confirmation, first verify all old direct actions and coordinator subprocesses have ended, then explicitly attest:
 
 ```sh
 device-library --credential-file ~/.device-library-runtime/operator.credential reconcile \
@@ -128,7 +128,7 @@ device-library --credential-file ~/.device-library-runtime/operator.credential r
 
 A reason alone observes; it does not transfer or release quarantine.
 An operation currently running in this coordinator cannot be attested away.
-Unknown old operations require the separate `--old-operations-ended` attestation.
+A trusted observation can automatically release a quarantined emulator only when it confirms the emulator is offline and no process for it remains, and every blocking `unknown` operation has remained unknown for more than 24 hours. Booting or online emulators, live processes, changed identity, unknown/foreign occupancy and physical devices still require operator confirmation. This age exception applies only to `unknown`; `prepared`, `running` and `waiting` operations continue to block automatic release. Other `unknown` operations require the separate `--old-operations-ended` attestation.
 These flags neither kill processes nor establish evidence automatically; the operator must possess that evidence.
 There is no global adb-server kill, fuzzy PID kill or destructive reset path.
 

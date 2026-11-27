@@ -15,7 +15,7 @@ Borrowers operate devices **directly with sim-use (default) or adb**, using the 
 1. **Borrow** — `device-library borrow` queues or activates a 30-minute lease and returns an exclusive operation selector (the device serial/avd name) bound to your owner process.
 2. **Work directly** — drive the device with your own sim-use or adb using that selector. The coordinator never proxies your actions.
 3. **Return** — `device-library return LEASE_ID --stopped` attests all your actions stopped and closes the lease. A healthy online emulator stays available and warm for 30 minutes so the next matching borrower can reuse it; an idle emulator is stopped after that window.
-4. **Fail safe** — one coordinator per host, a SQLite ledger as the source of truth, and epoch/lease fences that invalidate stale loans. When something goes wrong the device is quarantined for an operator, never blindly re-lent.
+4. **Fail safe** — one coordinator per host, a SQLite ledger as the source of truth, and epoch/lease fences that invalidate stale loans. A trusted observation can automatically release an offline emulator after confirming no process remains; an `unknown` operation stops blocking this release only after it has remained unknown for more than 24 hours. Booting or online emulators, live processes, identity changes, unknown/foreign occupancy and physical devices still require operator confirmation; `prepared`, `running` and `waiting` operations continue to block automatic release.
 
 ## 30-second start
 
