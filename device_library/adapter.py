@@ -221,6 +221,8 @@ class AndroidAdapter:
                               if p.startswith("transport_id:")), None)
             entry = {"serial": serial, "transport": transport, "online": status == "device"}
             if serial.startswith("emulator-"):
+                if serial in transports:
+                    capacity_errors.append("ambiguous emulator transports: " + serial)
                 emulator_transports.append(entry)
                 # ADB's emulator inventory alone cannot prove a stopped/offline
                 # emulator process does not exist; an unreadable emulator
@@ -315,11 +317,13 @@ class AndroidAdapter:
                 if console_port is not None:
                     linked = [entry for entry in emulator_transports
                               if serial_port(entry["serial"]) == console_port]
-                entry = dict(linked[0]) if len(linked) == 1 else {"online": False}
-                if len(linked) == 1:
-                    # This launch owns the transport, even while it is still offline.
-                    transport_errors.pop(linked[0]["serial"], None)
-                else:
+                if len(linked) > 1:
+                    reason = "startup emulator console port is ambiguous"
+                    capacity_errors.append(reason)
+                    launch_observations[d["id"]] = {"trusted": False, "launch_state": "unknown", "reason": reason}
+                    continue
+                entry = dict(linked[0]) if linked else {"online": False}
+                if not linked:
                     # No port match. Offline emulator transports that report no
                     # name yet belong to a booting process, not the whole pool.
                     for item in emulator_transports:
@@ -329,9 +333,8 @@ class AndroidAdapter:
                     serial = entry["serial"]
                     transport_error = transport_errors.pop(serial, None)
                     if transport_error:
-                        # The exact process and console port prove which
-                        # temporarily unreadable/offline transport is booting.
-                        pass
+                        # An unreadable AVD name cannot authorize a readiness probe.
+                        entry["online"] = False
                     elif entry.get("online") and entry.get("avd") != spec["avd_name"]:
                         reason = "startup emulator transport name disagrees with process"
                         capacity_errors.append(reason)

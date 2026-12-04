@@ -23,11 +23,14 @@ class AdapterLifecycleTests(unittest.TestCase):
         self.boot_sequence_index = 0
         self.boot_stage = None
         self.boot_values = []
+        self.boot_read_stages = []
         self.window_failures = 0
         self.launch_name = 'Test'
         self.command_port_args = '-port 5554'
         self.listener_ports = [5554]
+        self.console_recovery = None
         self.duplicate_transport = False
+        self.duplicate_offline_transport = False
         self.delayed_stop = False
         self.calls = []
         self.layout = '{"elements":[]}'
@@ -66,7 +69,10 @@ class AdapterLifecycleTests(unittest.TestCase):
                                                          len(self.boot_sequence) - 1)]
                 self.boot_sequence_index += 1
                 if self.boot_stage == 'offline':
-                    return 'List of devices attached\nemulator-5554 offline transport_id:1\n'
+                    inventory = 'List of devices attached\nemulator-5554 offline transport_id:1\n'
+                    if self.duplicate_offline_transport:
+                        inventory += 'emulator-5554 offline transport_id:2\n'
+                    return inventory
             inventory = 'List of devices attached\n' + (
                 'emulator-5554 device transport_id:1\n' if self.running else '')
             if self.running and self.duplicate_transport:
@@ -88,6 +94,9 @@ class AdapterLifecycleTests(unittest.TestCase):
             rows = ['COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME']
             rows.extend(f'emulator 123 stan 10u IPv4 0x1 0t0 TCP 127.0.0.1:{port} (LISTEN)'
                         for port in self.listener_ports)
+            if self.console_recovery is not None:
+                self.listener_ports = self.console_recovery
+                self.console_recovery = None
             return '\n'.join(rows) + '\n'
         if args[:5] == ['android', 'layout', '--device', 'emulator-5554', '--full']:
             if '--output' in args:
@@ -98,6 +107,7 @@ class AdapterLifecycleTests(unittest.TestCase):
                 return self.layout_stdout
             return self.layout_stdout + self.layout
         if args == ['adb', '-s', 'emulator-5554', 'shell', 'getprop', 'sys.boot_completed']:
+            self.boot_read_stages.append(self.boot_stage)
             if self.boot_values:
                 return self.boot_values.pop(0) + '\n'
             return '1\n'
@@ -167,27 +177,44 @@ class AdapterLifecycleTests(unittest.TestCase):
     def test_startup_without_listener_still_waits_for_boot(self):
         self.command_port_args = ''
         self.listener_ports = []
+        self.console_recovery = [5554]
         request = self.borrow()
         self.assertEqual(request['state'], 'active')
-        self.assertNotIn('startup emulator console port cannot be proven',
-                         self.lib._isolated_devices.values())
+        self.assertEqual(request['selector']['serial'], 'emulator-5554')
+        self.assertGreaterEqual(sum(args[:2] == ['lsof', '-nP'] for args in self.calls), 2)
 
     def test_startup_with_unmatched_even_listeners_still_waits_for_boot(self):
         self.command_port_args = ''
         self.listener_ports = [8554, 8556]
+        self.console_recovery = [5554, 8554, 8556]
         request = self.borrow()
         self.assertEqual(request['state'], 'active')
+        self.assertEqual(request['selector']['serial'], 'emulator-5554')
+        self.assertGreaterEqual(sum(args[:2] == ['lsof', '-nP'] for args in self.calls), 2)
 
     def test_startup_command_port_conflict_still_waits_for_boot(self):
-        self.command_port_args = '-port 5556'
+        self.command_port_args = '-port 5554'
+        self.listener_ports = [5556]
+        self.console_recovery = [5554, 5556]
         request = self.borrow()
         self.assertEqual(request['state'], 'active')
+        self.assertEqual(request['selector']['serial'], 'emulator-5554')
+        self.assertGreaterEqual(sum(args[:2] == ['lsof', '-nP'] for args in self.calls), 2)
 
     def test_startup_duplicate_transport_does_not_lend(self):
         self.duplicate_transport = True
         request = self.borrow()
         self.assertNotEqual(request['state'], 'active')
         self.assertFalse(self.lib.capacity_trusted)
+
+    def test_startup_duplicate_offline_transport_does_not_lend(self):
+        self.boot_sequence = ['offline', 'ready']
+        self.duplicate_offline_transport = True
+        request = self.borrow()
+        self.assertEqual(request['state'], 'revoked')
+        self.assertEqual(request['selector'], {})
+        self.assertFalse(self.lib.capacity_trusted)
+        self.assertEqual(self.lib.count_claims(), 1)
 
     def test_retention_expiry_stops_and_releases_after_observed_exit(self):
         request = self.borrow()
@@ -254,7 +281,17 @@ class AdapterLifecycleTests(unittest.TestCase):
                              for args in self.calls), 1)
         self.assertEqual(self.lib.count_claims(), 1)
 
-    def _launch_observation(self, serial_line, *, process_token='launch-123', process_count=1):
+    def test_cold_launch_does_not_probe_or_lend_before_avd_name_is_known(self):
+        self.boot_sequence = ['unnamed', 'ready']
+        self.boot_values = ['1', '1']
+        request = self.borrow()
+        self.assertEqual(request['state'], 'active')
+        self.assertEqual(request['selector']['serial'], 'emulator-5554')
+        self.assertNotIn('unnamed', self.boot_read_stages)
+        self.assertIn('ready', self.boot_read_stages)
+
+    def _launch_observation(self, serial_line, *, process_token='launch-123', process_count=1,
+                            name_reply='Test\nOK\n'):
         processes = '\n'.join(f'{pid} /sdk/emulator/emulator' for pid in range(123, 123 + process_count))
         def runner(args):
             if args == ['adb', 'devices', '-l']:
@@ -272,7 +309,7 @@ class AdapterLifecycleTests(unittest.TestCase):
                             for port in self.listener_ports)
                 return '\n'.join(rows) + '\n'
             if args[:2] == ['adb', '-s'] and args[3:] == ['emu', 'avd', 'name']:
-                return 'Test\nOK\n'
+                return name_reply
             self.fail(f'unexpected observation command: {args}')
         d = dict(self.device)
         d['launch_token'] = 'launch-123'
@@ -352,6 +389,33 @@ class AdapterLifecycleTests(unittest.TestCase):
             'emulator-5554 offline transport_id:1\nemulator-5554 offline transport_id:2')
         self.assertFalse(duplicated['capacity_trusted'])
         self.assertTrue(any('ambiguous' in error for error in duplicated['capacity_errors']))
+
+    def test_unnamed_online_transport_remains_booting(self):
+        observation = self._launch_observation('emulator-5554 device transport_id:1',
+                                               name_reply='\n')
+        self.assertTrue(observation['capacity_trusted'], observation['capacity_errors'])
+        target = observation['devices'][self.device['id']]
+        self.assertEqual(target['launch_state'], 'associated')
+        self.assertTrue(target['booting'])
+        self.assertFalse(target['online'])
+        self.assertEqual(target['serial'], 'emulator-5554')
+
+    def test_different_online_avd_name_remains_untrusted(self):
+        observation = self._launch_observation('emulator-5554 device transport_id:1',
+                                               name_reply='Other\nOK\n')
+        self.assertFalse(observation['capacity_trusted'])
+        self.assertFalse(observation['devices'][self.device['id']]['trusted'])
+        self.assertIn('startup emulator transport name disagrees with process',
+                      observation['capacity_errors'])
+
+    def test_duplicate_offline_transports_are_untrusted_without_proven_port(self):
+        self.command_port_args = ''
+        self.listener_ports = []
+        observation = self._launch_observation(
+            'emulator-5554 offline transport_id:1\n'
+            'emulator-5554 offline transport_id:2')
+        self.assertFalse(observation['capacity_trusted'])
+        self.assertTrue(any('ambiguous' in error for error in observation['capacity_errors']))
 
     def test_unmatched_launch_process_and_duplicate_instances_stay_untrusted(self):
         mismatched = self._launch_observation('emulator-5554 offline transport_id:1',

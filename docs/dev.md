@@ -72,9 +72,10 @@ reason `borrower_process_unknown`. Pre-upgrade records without an owner advertis
   `ANDROID_AVD_HOME` for the registered storage. SDK variables are not injected because they can redirect `android` to another binary.
   The start command has a 900-second timeout and uses the ordinary command runner's process-group cleanup on
   timeout. Startup output is discarded so inherited emulator streams cannot keep a capture pipe open after CLI exit.
-  Device-library does not monitor startup logs, poll boot readiness, retry rendering failures, or issue
-  snapshot-save commands. GPU and snapshot behavior belong to Android CLI and the AVD configuration.
-  Normal inventory, identity and preparation checks still run after the command returns.
+  Device-library does not monitor startup logs, retry rendering failures, or issue snapshot-save commands.
+  GPU and snapshot behavior belong to Android CLI and the AVD configuration. After the command returns,
+  inventory observations wait for a uniquely associated transport, its AVD name and boot readiness before
+  preparation and lending. Duplicate emulator transports leave capacity untrusted, even while offline.
 - Pixel 7 `no-credential-wake` preparation first reads `dumpsys lock_settings` with a two-second timeout. A reported
   `CredentialType` other than `NONE` (or a nonzero `Quality` on older formats) returns structured
   `screen_credential_policy_conflict` before any wake action; the request fails terminally, its ungranted lease closes,
