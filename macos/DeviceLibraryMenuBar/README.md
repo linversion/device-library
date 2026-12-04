@@ -38,6 +38,10 @@ swift run DeviceLibraryMenuBar   # 直接运行（菜单栏出现图标）
 # 或运行已构建产物：.build/debug/DeviceLibraryMenuBar
 ```
 
+在包目录中也可运行启动脚本 `./start.sh`；从其他工作目录可直接调用该脚本的路径。脚本只检查当前用户是否已有 `DeviceLibraryMenuBar` 进程；已有实例时会提示并成功退出，不会停止或重建它。此检查不构成并发启动锁，两次同时启动仍可能发生竞态。需要应用代码更新时，先从菜单栏退出现有实例，再运行脚本。
+
+脚本会在包目录前台执行 `swift run --disable-keychain --disable-netrc DeviceLibraryMenuBar`。首次运行或源代码改变后，Swift 可能需要编译；菜单栏应用退出前，启动命令会占用当前终端。如果进程查询失败或找不到 Swift，脚本会报告错误并返回非零状态。
+
 也可以 `swift build -c release` 后把 `.build/release/DeviceLibraryMenuBar` 拷到 `~/Applications` 之类的位置长期使用；如需开机自启，把它加入「系统设置 → 登录项」。
 
 ## 验证
