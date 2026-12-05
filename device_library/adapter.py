@@ -1,12 +1,18 @@
 """Narrow lifecycle/recovery adapters. No ordinary borrower action gateway."""
+import ctypes
+import hashlib
 import ipaddress
 import json
 import os
 import re
 import signal
+import stat
+import struct
 import subprocess
+import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 
@@ -446,17 +452,32 @@ class AndroidAdapter:
     def validate_registration(self, kind, spec):
         if kind != "emulator":
             return
+        recorded_identity = spec.get("avd_identity")
+        if not isinstance(recorded_identity, str) or not recorded_identity:
+            raise ObservationError("AVD storage identity missing or malformed")
+        is_v2 = recorded_identity.startswith("v2:")
         try:
-            path = Path(spec["avd_path"]).resolve(strict=True)
+            registered_path = Path(spec["avd_path"])
+            path = registered_path.resolve(strict=True)
+            if is_v2 and (not registered_path.is_absolute() or str(registered_path) != str(path)):
+                raise ObservationError("v2 AVD registration path must be canonical and absolute")
             descriptor = path.parent / (spec["avd_name"] + ".ini")
             values = [line.split("=", 1)[1].strip()
                       for line in descriptor.read_text().splitlines()
                       if line.split("=", 1)[0].strip() == "path" and "=" in line]
             if len(values) != 1 or not Path(values[0]).is_absolute() or Path(values[0]).resolve(strict=True) != path:
                 raise ObservationError("AVD launch descriptor does not point to registered storage")
-        except OSError as exc:
-            raise ObservationError("AVD launch descriptor missing or unreadable") from exc
-        if avd_identity(path) != spec["avd_identity"]:
+        except ObservationError:
+            raise
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            raise ObservationError("AVD launch descriptor or storage path missing or unreadable") from exc
+        if is_v2:
+            if not _valid_v2_identity(recorded_identity) or sys.platform != "darwin":
+                raise ObservationError("AVD v2 storage identity cannot be verified")
+            current_identity = avd_identity(path)
+        else:
+            current_identity = _legacy_avd_identity(path)
+        if current_identity != recorded_identity:
             raise ObservationError("AVD storage identity changed")
 
     def start(self, device):
@@ -678,11 +699,81 @@ class AndroidAdapter:
                 "verified": "Android system ANR resource/window/package; Close cleared; health checked" if kind == "close-system-anr" else "explicit unlocked keyguard fields; health checked"}
 
 
+_ATTR_VOL_UUID = 0x00040000
+_V2_IDENTITY = re.compile(
+    r"v2:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):"
+    r"([1-9][0-9]{0,19}):([0-9a-f]{64})\Z")
+
+
+class _AttrList(ctypes.Structure):
+    _fields_ = [("bitmapcount", ctypes.c_uint16), ("reserved", ctypes.c_uint16),
+                ("commonattr", ctypes.c_uint32), ("volattr", ctypes.c_uint32),
+                ("dirattr", ctypes.c_uint32), ("fileattr", ctypes.c_uint32),
+                ("forkattr", ctypes.c_uint32)]
+
+
+def _directory_stat(path):
+    return Path(path).stat()
+
+
+def _volume_uuid(path):
+    if sys.platform != "darwin":
+        raise ObservationError("AVD volume UUID is only available on macOS")
+    try:
+        getattrlist = ctypes.CDLL(None, use_errno=True).getattrlist
+        getattrlist.argtypes = [ctypes.c_char_p, ctypes.POINTER(_AttrList),
+                                ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong]
+        getattrlist.restype = ctypes.c_int
+        attributes = _AttrList(5, 0, 0, _ATTR_VOL_UUID, 0, 0, 0)
+        buffer = ctypes.create_string_buffer(20)
+        result = getattrlist(os.fsencode(path), ctypes.byref(attributes), buffer,
+                             ctypes.sizeof(buffer), 0)
+    except (AttributeError, OSError, TypeError, ValueError) as exc:
+        raise ObservationError("AVD volume UUID unavailable") from exc
+    if result != 0 or struct.unpack_from("=I", buffer.raw)[0] != ctypes.sizeof(buffer):
+        raise ObservationError("AVD volume UUID unavailable")
+    value = str(uuid.UUID(bytes=buffer.raw[4:20]))
+    if value == str(uuid.UUID(int=0)):
+        raise ObservationError("AVD volume UUID unavailable")
+    return value
+
+
+def _storage_identity_parts(path):
+    resolved = Path(path).resolve(strict=True)
+    before = _directory_stat(resolved)
+    if not stat.S_ISDIR(before.st_mode):
+        raise ObservationError("AVD storage path is not a directory")
+    config_digest = hashlib.sha256((resolved / "config.ini").read_bytes()).hexdigest()
+    after = _directory_stat(resolved)
+    if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+        raise ObservationError("AVD storage changed during identity check")
+    return resolved, before, config_digest
+
+
+def _legacy_avd_identity(path):
+    _, st, config_digest = _storage_identity_parts(path)
+    return f"{st.st_dev}:{st.st_ino}:{config_digest}"
+
+
+def _valid_v2_identity(value):
+    if not isinstance(value, str):
+        return False
+    match = _V2_IDENTITY.fullmatch(value)
+    if not match or int(match.group(2)) > 2**64 - 1:
+        return False
+    return uuid.UUID(match.group(1)).int != 0
+
+
 def avd_identity(path):
-    import hashlib
-    p = Path(path).resolve(strict=True)
-    st = p.stat()
-    return f"{st.st_dev}:{st.st_ino}:" + hashlib.sha256((p / "config.ini").read_bytes()).hexdigest()
+    resolved, st, config_digest = _storage_identity_parts(path)
+    if sys.platform != "darwin":
+        return f"{st.st_dev}:{st.st_ino}:{config_digest}"
+    volume_uuid = _volume_uuid(resolved)
+    # st_dev and inode must still identify the directory read before the UUID lookup.
+    after = _directory_stat(resolved)
+    if (st.st_dev, st.st_ino) != (after.st_dev, after.st_ino):
+        raise ObservationError("AVD storage changed during identity check")
+    return f"v2:{volume_uuid}:{st.st_ino}:{config_digest}"
 
 
 class FakeAdapter:

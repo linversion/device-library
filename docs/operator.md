@@ -52,20 +52,24 @@ The directory basename may differ from the launch name; registration, start and 
 {
   "avd_name": "Pixel_API35",
   "avd_path": "/absolute/avd-root/Pixel_API35.avd",
-  "avd_identity": "DEVICE:INODE:CONFIG_SHA256",
+  "avd_identity": "v2:VOLUME_UUID:INODE:CONFIG_SHA256",
   "sdk_root": "/absolute/android-sdk",
   "capabilities": {"api": "35"}
 }
 ```
 
-Compute the storage identity without accessing a device, then register:
+Resolve the absolute storage path and compute its identity without accessing a device, then register:
 
 ```sh
-python3 -c 'from pathlib import Path; from device_library.adapter import avd_identity; print(avd_identity(Path("/absolute/avd-root/Pixel_API35.avd")))'
+python3 -c 'import json; from pathlib import Path; from device_library.adapter import avd_identity; p=Path("/absolute/avd-root/Pixel_API35.avd").resolve(strict=True); print(json.dumps({"avd_path":str(p),"avd_identity":avd_identity(p)}))'
 device-library --credential-file ~/.device-library-runtime/operator.credential \
   devices register --kind emulator --alias Pixel_API35 --spec-file avd.json
 # Physical registration uses --kind physical and its corresponding spec.
 ```
+
+On macOS, `avd_identity()` returns `v2:VOLUME_UUID:INODE:CONFIG_SHA256`. The adapter reads the UUID for the filesystem containing the AVD directory with `getattrlist(ATTR_VOL_UUID)`; the filesystem device number is not part of this cross-restart identity. A v2 registration stores the resolved absolute AVD path and requires its launch descriptor to point to that same directory. Other platforms continue to use `DEVICE:INODE:CONFIG_SHA256`.
+
+Existing three-part registrations remain unchanged and are compared strictly, including their filesystem device number. The coordinator does not migrate them automatically; a changed or unverifiable identity isolates that device and requires the existing operator process. Do not replace a legacy identity with a current v2 value unless the old registration is separately retired and the AVD has been verified safe to re-register.
 
 Duplicate AVD names across SDK/AVD roots are unsupported and block discovery.
 Starts use `android emulator start <avd>` with explicit ANDROID_AVD_HOME only.
@@ -90,8 +94,7 @@ device-library --credential-file ~/.device-library-runtime/operator.credential \
   --old-client-stopped
 ```
 
-AVD storage identity binds canonical path, filesystem device/inode and config.ini digest.
-A recreated or changed AVD fails that device's observation: the registration is quarantined in isolation (healthy devices stay schedulable) and requires operator investigation; automatic identity migration is unsupported.
+On macOS, v2 storage identity binds the volume UUID, directory inode and config.ini digest; validation also requires the canonical registered path and launch descriptor to match. Other platforms and existing registrations use the strict `DEVICE:INODE:CONFIG_SHA256` identity. A replaced volume, directory, configuration, or descriptor path, and any unreadable v2 UUID, fails that device's observation: the registration is quarantined in isolation (healthy devices stay schedulable) and requires operator investigation; automatic identity migration is unsupported.
 After verifying old direct actions stopped, retire the obsolete registration, then register the new identity under a fresh device ID.
 Retirement refuses any unclosed lease or unresolved coordinator operation and preserves all historical leases/bindings.
 It never stops/deletes an AVD or frees a running instance slot; that instance remains foreign until transferred.

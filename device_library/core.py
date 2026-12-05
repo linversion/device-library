@@ -290,6 +290,15 @@ class Library:
         string_fields = ("hardware_serial", "model") if kind == "physical" else required
         if any(not isinstance(spec[k], str) or not spec[k].strip() for k in string_fields):
             raise Fault("identity_fields_must_be_nonempty_strings")
+        if kind == "emulator" and spec["avd_identity"].startswith("v2:"):
+            registered_path = Path(spec["avd_path"])
+            if not registered_path.is_absolute():
+                raise Fault("v2 AVD registration path must be absolute", 5)
+            try:
+                spec = dict(spec)
+                spec["avd_path"] = str(registered_path.resolve(strict=True))
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise Fault("invalid_registration: AVD storage path missing or unreadable", 5) from exc
         if kind == "physical" and (not isinstance(spec["serials"], list) or not spec["serials"] or any(not isinstance(serial, str) or not serial.strip() or serial.startswith("-") for serial in spec["serials"])):
             raise Fault("serials_must_be_nonempty_string_array")
         capabilities = spec.get("capabilities", {})
