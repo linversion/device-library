@@ -1,13 +1,13 @@
 # device-library
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
+[![Rust](https://img.shields.io/badge/CLI%20%26%20coordinator-Rust-orange.svg)](rust/README.md)
 
 English | [中文](README.zh-CN.md)
 
 **Multiple AI agents debugging Android on the same machine will grab the same device at the same time and stomp on each other's sessions.** device-library is a local coordinator that stops the fight: agents borrow a device, get an exclusive lease, work on it directly, and return it when done.
 
-An independent Python 3.10+ Android device lending coordinator with no external dependencies.
+The macOS CLI and coordinator are implemented in Rust. The Python package remains available for compatibility.
 Borrowers operate devices **directly with sim-use (default) or adb**, using the explicit selector granted by an active lease. The coordinator provides lending, capacity accounting, return handshakes and narrowly scoped recovery.
 
 ## How it works
@@ -21,7 +21,9 @@ Borrowers operate devices **directly with sim-use (default) or adb**, using the 
 
 ```sh
 # 1. Install
-python3 -m pip install .
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+./rust/build-macos.sh
+export PATH="$PWD/rust/target/release:$PATH"
 
 # 2. Start the coordinator (first run creates the ledger; register devices per docs/operator.md)
 device-library serve --init
@@ -43,7 +45,7 @@ All replies are JSON with `ok`, plus `result` or `reason` and an exit code. Run 
 
 - **Cooperative coordination.** Credentials, socket and DB are mode-0600 files owned by one OS user; this is arbitration among cooperating clients, not isolation against malicious ones.
 - **One host, one OS user.** Version 0.1 targets a single machine; multi-host and multi-user enforcement are out of scope.
-- **Not a device farm.** No remote access, no web dashboard, no horizontal scaling — it coordinates the devices plugged into this host.
+- **Not a device farm.** The coordinator can also lend an already-running emulator on a registered remote Mac through SSH and a dedicated ADB server.
 - **Not a UI-action proxy.** There is no command gateway, test runner, click/input/screenshot wrapper or borrower-process manager. You drive the device yourself; the coordinator only manages who may use which device, and for how long.
 
 ## Documentation map

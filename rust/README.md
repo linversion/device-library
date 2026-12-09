@@ -1,4 +1,4 @@
-# Native CLI and prototype coordinator
+# Native CLI and coordinator
 
 Build from this directory with `cargo build --release --locked`. The executable is `target/release/device-library`. The CLI speaks the existing newline-delimited Unix socket protocol. With no test runtime specified, client commands use the same operator and borrower credential conventions and endpoint as the installed device library.
 
