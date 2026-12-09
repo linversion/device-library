@@ -78,6 +78,8 @@ pub enum Command {
         about = "check service health, ledger freshness and support status without contacting or repairing devices"
     )]
     Doctor,
+    /// Read the three-state menu bar health summary.
+    MenuStatus,
     #[command(about = "(operator) stop the running coordinator service")]
     Shutdown,
 }

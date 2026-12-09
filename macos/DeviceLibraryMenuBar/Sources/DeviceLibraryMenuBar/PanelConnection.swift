@@ -15,15 +15,20 @@ struct PanelState: Codable {
     let cliAvailable: Bool
 }
 
-enum PanelUpdate: Codable {
-    case display(PanelState)
-    case close
+struct PanelUpdate: Decodable {
+    let action: String
+    let messages: [String: ActionMessage]?
+    let busy: Set<String>?
 }
 
-enum PanelAction: Codable {
-    case refresh
-    case release(String)
-    case quit
+struct PanelEvent: Encodable {
+    let action: String
+    var id: String? = nil
+    var status: String? = nil
+}
+
+enum PanelAction {
+    case refresh, release(String), quit
 }
 
 /// Private inherited pipes. Read and write off the UI thread, in wire order.

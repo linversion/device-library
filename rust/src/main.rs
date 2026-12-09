@@ -203,6 +203,7 @@ fn execute(cli: Cli) -> Result<(Value, i32)> {
             json!({"device":a.device,"reason":a.reason,"stopped":a.old_client_stopped,"operations_ended":a.old_operations_ended}),
         ),
         Command::Backup(a) => ("backup", json!({"path":a.path})),
+        Command::MenuStatus => ("menu_status", json!({})),
         Command::Doctor => ("doctor", json!({})),
         Command::Retention => ("retention", json!({})),
         Command::Shutdown => ("shutdown", json!({})),

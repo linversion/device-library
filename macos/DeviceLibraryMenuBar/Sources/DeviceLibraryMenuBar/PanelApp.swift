@@ -4,10 +4,11 @@ import SwiftUI
 @MainActor
 final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let model = DeviceViewModel(client: .live())
-    private let connection = PanelConnection<PanelAction, PanelUpdate>(input: .standardInput, output: .standardOutput)
+    private let connection = PanelConnection<PanelEvent, PanelUpdate>(input: .standardInput, output: .standardInput)
     private let anchor: NSRect
     private let screenFrame: NSRect
     private var panel: NSPanel?
+    private var refreshPending = false
 
     init(anchor: NSRect, screenFrame: NSRect) {
         self.anchor = anchor
@@ -15,20 +16,53 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // stdout is a private unlinked session file inherited from the icon.
+        // Restore the last good rows for immediate reopen, including during an outage.
+        let cache = FileHandle.standardOutput
+        if (try? cache.seek(toOffset: 0)) != nil, let data = try? cache.readToEnd(),
+           let state = try? JSONDecoder().decode(PanelState.self, from: data) {
+            model.display(state)
+        }
+        showPanel()
         connection.receive({ [weak self] update in
             guard let self else { return }
-            switch update {
-            case .display(let state):
-                self.model.display(state)
-                if self.panel == nil { self.showPanel() }
-            case .close:
-                NSApp.terminate(nil)
+            switch update.action {
+            case "refresh": Task { await self.refresh() }
+            case "actions": self.model.updateActions(update.messages ?? [:], busy: update.busy ?? [])
+            case "close": NSApp.terminate(nil)
+            default: break
             }
         }, ended: { NSApp.terminate(nil) })
     }
 
+    private func perform(_ action: PanelAction) {
+        switch action {
+        case .release(let id): connection.send(PanelEvent(action: "release", id: id))
+        case .refresh: Task { await refresh() }
+        case .quit: connection.send(PanelEvent(action: "quit"))
+        }
+    }
+
+    private func refresh() async {
+        if model.isRefreshing { refreshPending = true; return }
+        repeat {
+            refreshPending = false
+            await model.refresh()
+        } while refreshPending
+        let status = model.menuStatus
+        connection.send(PanelEvent(action: "status", status: status))
+        let cache = FileHandle.standardOutput
+        if let bytes = try? JSONEncoder().encode(model.panelState) {
+            do {
+                try cache.seek(toOffset: 0)
+                try cache.write(contentsOf: bytes)
+                try cache.truncate(atOffset: UInt64(bytes.count))
+            } catch { /* A fresh snapshot is still available from the coordinator. */ }
+        }
+    }
+
     private func showPanel() {
-        let hosting = NSHostingView(rootView: MenuContentView(model: model, perform: { [weak self] in self?.connection.send($0) }))
+        let hosting = NSHostingView(rootView: MenuContentView(model: model, perform: { [weak self] in self?.perform($0) }))
         let size = hosting.fittingSize
         let panel = DevicePanel(contentRect: NSRect(origin: .zero, size: size),
                                 styleMask: [.borderless], backing: .buffered, defer: false)

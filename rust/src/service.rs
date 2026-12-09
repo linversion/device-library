@@ -80,6 +80,17 @@ impl Service {
             return Err(fault("operator_credential_required", 4));
         }
         let result = match cmd {
+            "menu_status" => {
+                let anomaly = crate::leases::has_menu_attention(&self.lib.db, &self.lib.epoch)?;
+                let status = if anomaly {
+                    "attention"
+                } else if self.observation["complete"] == false {
+                    "degraded"
+                } else {
+                    "normal"
+                };
+                json!({"status":status})
+            }
             "doctor" => {
                 json!({"state":"running","library_id":self.lib.id,"epoch":self.lib.epoch,"policy":"cooperative-v1","adapter":if self.host.is_some(){"AndroidAdapter"}else{"FakeAdapter"},"data_dir":self.lib.dir,"emulator_capacity":self.lib.capacity,"inventory_complete":self.observation["complete"],"emulator_capacity_trusted":self.observation["capacity_trusted"],"isolated_devices":self.observation.get("device_errors").cloned().unwrap_or_else(||json!({})),"observation_reason":self.observation["reason"],"claims":self.lib.db.query_row("SELECT count(*) FROM claims",[],|r|r.get::<_,i64>(0))?})
             }

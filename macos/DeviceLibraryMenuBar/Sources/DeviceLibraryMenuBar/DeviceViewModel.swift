@@ -24,7 +24,6 @@ final class DeviceViewModel: ObservableObject {
 
     /// 适度自动刷新：默认 30 秒一次，另有手动刷新按钮。
     static let refreshInterval: TimeInterval = 30
-    private var timer: Timer?
 
     init(client: DeviceLibraryClient) {
         self.client = client
@@ -53,12 +52,9 @@ final class DeviceViewModel: ObservableObject {
         actionMessages = state.actionMessages
     }
 
-    func start() {
-        guard timer == nil else { return }
-        timer = Timer.scheduledTimer(withTimeInterval: Self.refreshInterval, repeats: true) { [weak self] _ in
-            Task { await self?.refresh() }
-        }
-        Task { await refresh() }
+    func updateActions(_ messages: [String: ActionMessage], busy: Set<String>) {
+        actionMessages = messages
+        reconcilingIDs = busy
     }
 
     // MARK: - Derived state
@@ -89,10 +85,10 @@ final class DeviceViewModel: ObservableObject {
         return false
     }
 
-    var menuBarSymbol: String {
-        if !anomalies.isEmpty { return "exclamationmark.triangle.fill" }
-        if lastError != nil || serviceDegraded { return "exclamationmark.circle" }
-        return "square.on.square"
+    var menuStatus: String {
+        if lastError != nil { return "degraded" }
+        if !anomalies.isEmpty { return "attention" }
+        return serviceDegraded ? "degraded" : "normal"
     }
 
     /// Latest anomaly explanation for a device: the lease attention record
@@ -125,26 +121,22 @@ final class DeviceViewModel: ObservableObject {
         }
     }
 
-    func reconcile(_ device: Device) async {
-        guard !reconcilingIDs.contains(device.id) else { return }
-        reconcilingIDs.insert(device.id)
-        defer { reconcilingIDs.remove(device.id) }
+    func release(id: String) async -> ActionMessage {
         let reason = "操作员通过菜单栏确认:旧客户端已停止,旧协调操作已结束"
         do {
-            let result = try await runBlocking { try self.client.reconcile(deviceID: device.id, reason: reason) }
+            let result = try await runBlocking { try self.client.reconcile(deviceID: id, reason: reason) }
             if result.complete == false {
-                actionMessages[device.id] = ActionMessage(
+                return ActionMessage(
                     succeeded: false,
                     text: L10n.format("Observation incomplete. Device state unchanged: %@", result.reason ?? L10n.text("Unknown reason")))
             } else {
-                actionMessages[device.id] = ActionMessage(
+                return ActionMessage(
                     succeeded: true,
                     text: L10n.format("Recovery submitted. Current state: %@", DevicePresenter.stateLabel(result.state ?? "unknown")))
             }
         } catch {
-            actionMessages[device.id] = ActionMessage(succeeded: false, text: Self.describe(error))
+            return ActionMessage(succeeded: false, text: Self.describe(error))
         }
-        await refresh()
     }
 
     // MARK: - Helpers

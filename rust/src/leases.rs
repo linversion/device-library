@@ -50,6 +50,16 @@ fn validity(db: &Connection, epoch: &str, l: &Value) -> Result<(Value, Value)> {
         (json!("active"), Value::Null)
     })
 }
+/// Check the same fence/deadline conditions as the detailed lease view without
+/// collecting device descriptions, request bodies, or action explanations.
+pub fn has_menu_attention(db: &Connection, epoch: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM devices d LEFT JOIN leases l ON l.device=d.id AND l.state!='closed'
+         WHERE d.state!='retired' AND (d.state='quarantined' OR l.state IN ('revoked','expired','fenced')
+         OR (l.state='active' AND (l.epoch IS NOT ?1 OR l.fence IS NOT d.fence OR coalesce(l.deadline,0)<=?2))))",
+        params![epoch, monotonic()], |row| row.get(0),
+    )?)
+}
 pub fn attention(db: &Connection, epoch: &str, id: &str) -> Result<Value> {
     let Some(l) = rows(
         db,
@@ -644,4 +654,35 @@ fn quarantine(db: &Connection, epoch: &str, l: &Value, reason: &str) -> Result<(
         None,
         json!({"reason":reason}),
     )
+}
+
+#[cfg(test)]
+mod menu_status_tests {
+    use super::*;
+
+    #[test]
+    fn summary_matches_visible_quarantine_and_lease_attention() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE devices(id,state,fence);
+            CREATE TABLE leases(device,state,epoch,fence,deadline);
+            INSERT INTO devices VALUES('a','available',1),('b','retired',1);
+            INSERT INTO leases VALUES('a','active','epoch',1,1e30),('b','revoked','old',0,0);",
+        )
+        .unwrap();
+        let attention = || has_menu_attention(&db, "epoch").unwrap();
+        assert!(!attention());
+        for change in ["deadline=0", "epoch='old'", "fence=0", "state='revoked'"] {
+            db.execute(&format!("UPDATE leases SET {change} WHERE device='a'"), [])
+                .unwrap();
+            assert!(attention(), "{change}");
+            db.execute("UPDATE leases SET deadline=1e30,epoch='epoch',fence=1,state='active' WHERE device='a'", []).unwrap();
+        }
+        db.execute("UPDATE leases SET state='closed',deadline=0", [])
+            .unwrap();
+        assert!(!attention());
+        db.execute("UPDATE devices SET state='quarantined' WHERE id='a'", [])
+            .unwrap();
+        assert!(attention());
+    }
 }

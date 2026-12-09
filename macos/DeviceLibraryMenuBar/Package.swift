@@ -11,8 +11,13 @@ let package = Package(
             path: "Sources/DeviceLibraryCore"
         ),
         .executableTarget(
+            name: "DeviceLibraryStatusItem",
+            path: "Sources/StatusItem",
+            linkerSettings: [.linkedFramework("AppKit")]
+        ),
+        .executableTarget(
             name: "DeviceLibraryMenuBar",
-            dependencies: ["DeviceLibraryCore"],
+            dependencies: ["DeviceLibraryCore", "DeviceLibraryStatusItem"],
             path: "Sources/DeviceLibraryMenuBar",
             resources: [.process("Icons"), .process("Localization")]
         ),

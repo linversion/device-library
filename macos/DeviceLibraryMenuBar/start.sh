@@ -8,7 +8,7 @@ if ! command -v pgrep >/dev/null 2>&1; then
     exit 127
 fi
 
-pgrep -u "$UID" -x "$APP_NAME" >/dev/null
+pgrep -u "$UID" -x "DeviceLibraryStatusItem|DeviceLibraryMenuBar" >/dev/null
 process_status=$?
 if [ "$process_status" -eq 0 ]; then
     printf '%s\n' "$APP_NAME 已在运行。需要应用代码更新时，请先从菜单栏退出现有进程。"
