@@ -5,9 +5,24 @@ import DeviceLibraryCore
 struct MenuContentView: View {
     @ObservedObject var model: DeviceViewModel
 
+    let maximumHeight: CGFloat
     let perform: (PanelAction) -> Void
 
     var body: some View {
+        ViewThatFits(in: .vertical) {
+            content
+            ScrollView { content }
+        }
+        .frame(maxHeight: maximumHeight)
+        .fixedSize(horizontal: false, vertical: true)
+        .background {
+            GeometryReader { geometry in
+                MenuWindowHeight(contentHeight: geometry.size.height)
+            }
+        }
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
             Divider()
@@ -20,11 +35,6 @@ struct MenuContentView: View {
         .background { PanelGlass().overlay(Color(red: 0.13, green: 0.33, blue: 0.45).opacity(0.21)) }
         .environment(\.colorScheme, .dark)
         .fixedSize(horizontal: false, vertical: true)
-        .background {
-            GeometryReader { geometry in
-                MenuWindowHeight(contentHeight: geometry.size.height)
-            }
-        }
     }
 
     // MARK: - Header

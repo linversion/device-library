@@ -20,6 +20,8 @@
     NSMutableDictionary *_messages;
     NSMutableSet *_busy;
     NSUInteger _generation;
+    NSRect _panelScreen, _nextAnchor;
+    NSScreen *_nextScreen;
     BOOL _closing, _reopen, _reading, _refreshPending, _legacy;
 }
 
@@ -44,10 +46,34 @@ static NSString *cliPath(void) {
     _cli = cliPath();
     _busy = [NSMutableSet set];
     _messages = [NSMutableDictionary dictionary];
+    [self installItem];
+    [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:@selector(restoreItem:)
+        name:@"com.apple.screenIsUnlocked" object:nil];
+    [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(restoreItem:)
+        name:NSWorkspaceDidWakeNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(restoreItem:)
+        name:NSApplicationDidChangeScreenParametersNotification object:nil];
+}
+
+- (void)restoreItem:(NSNotification *)note {
+    if (_panel) {
+        _reopen = NO;
+        _closing = YES;
+        [self send:@{@"action":@"close"}];
+    }
+    NSRect anchor;
+    if ([self screenForAnchor:&anchor allowClickFallback:NO]) return;
+    [self installItem];
+}
+
+- (void)installItem {
+    NSImage *image = _item.button.image;
+    if (_item) [NSStatusBar.systemStatusBar removeStatusItem:_item];
     _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
     _item.button.target = self;
     _item.button.action = @selector(toggle:);
-    [self display:@"normal"];
+    if (image) _item.button.image = image;
+    else [self display:@"normal"];
 }
 
 - (void)display:(NSString *)status {
@@ -160,8 +186,11 @@ static NSString *cliPath(void) {
         _panel = nil;
         _pending = nil;
         _closing = NO;
-        if (_reopen) { _reopen = NO; [self toggle:nil]; }
-        else dispatch_async(dispatch_get_main_queue(), ^{ if (!self->_panel) malloc_zone_pressure_relief(NULL, 0); });
+        if (_reopen) {
+            _reopen = NO;
+            [self openAt:_nextAnchor screen:_nextScreen];
+        } else dispatch_async(dispatch_get_main_queue(), ^{ if (!self->_panel) malloc_zone_pressure_relief(NULL, 0); });
+        _nextScreen = nil;
         return;
     }
     [_pending appendData:data];
@@ -175,15 +204,66 @@ static NSString *cliPath(void) {
     }
 }
 
+// A status item has a separate menu-bar window on each display. Its button
+// can still belong to a placeholder window while AppKit restores the session.
+- (NSScreen *)screenForAnchor:(NSRect *)anchor allowClickFallback:(BOOL)allowClickFallback {
+    NSWindow *buttonWindow = _item.button.window;
+    NSPoint mouse = NSEvent.mouseLocation;
+    NSScreen *fallback = nil;
+    NSRect fallbackRect = NSZeroRect;
+    for (NSScreen *screen in NSScreen.screens) {
+        for (NSWindow *window in NSApp.windows) {
+            if (!buttonWindow || window.class != buttonWindow.class) continue;
+            NSRect rect = window.frame;
+            if (NSIsEmptyRect(rect) || !NSContainsRect(screen.frame, rect) ||
+                fabs(NSMaxY(screen.frame) - NSMaxY(rect)) > 1) continue;
+            if (NSPointInRect(mouse, rect)) {
+                *anchor = rect;
+                return screen;
+            }
+            if (!fallback || window == buttonWindow) {
+                fallback = screen;
+                fallbackRect = rect;
+            }
+        }
+    }
+    // A forwarded mouse action can arrive before the replica has moved.
+    NSEventType type = NSApp.currentEvent.type;
+    if (allowClickFallback && (!fallback || type == NSEventTypeLeftMouseUp || type == NSEventTypeLeftMouseDown)) {
+        for (NSScreen *screen in NSScreen.screens) {
+            CGFloat inset = NSMaxY(screen.frame) - NSMaxY(screen.visibleFrame);
+            CGFloat height = inset > 0 && inset < 64 ? inset : NSStatusBar.systemStatusBar.thickness;
+            NSRect strip = NSMakeRect(NSMinX(screen.frame), NSMaxY(screen.frame) - height,
+                                      NSWidth(screen.frame), height);
+            if (NSPointInRect(mouse, strip)) {
+                *anchor = NSMakeRect(mouse.x - 1, NSMinY(strip), 2, height);
+                return screen;
+            }
+        }
+    }
+    *anchor = fallbackRect;
+    return fallback;
+}
+
 - (void)toggle:(id)sender {
+    NSRect rect = NSZeroRect;
+    NSScreen *screen = [self screenForAnchor:&rect allowClickFallback:YES];
     if (_panel) {
-        if (_closing) { _reopen = !_reopen; return; }
-        _closing = YES;
-        [self send:@{@"action":@"close"}];
+        if (_closing) { _reopen = !_reopen; }
+        else {
+            _closing = YES;
+            _reopen = screen && !NSEqualRects(screen.frame, _panelScreen);
+            [self send:@{@"action":@"close"}];
+        }
+        _nextAnchor = rect;
+        _nextScreen = screen;
         return;
     }
-    NSStatusBarButton *button = _item.button;
-    if (!button.window) return;
+    [self openAt:rect screen:screen];
+}
+
+- (void)openAt:(NSRect)rect screen:(NSScreen *)screen {
+    if (!screen || !NSContainsRect(screen.frame, rect)) return;
     if (!_cache) {
         // tmpfile unlinks immediately. No path, durable ledger, or stale session file.
         FILE *file = tmpfile();
@@ -199,16 +279,16 @@ static NSString *cliPath(void) {
     for (int i=0; i<2; ++i) { fcntl(pair[i],F_SETFD,FD_CLOEXEC); setsockopt(pair[i],SOL_SOCKET,SO_NOSIGPIPE,&yes,sizeof(yes)); }
     NSFileHandle *parent = [[NSFileHandle alloc] initWithFileDescriptor:pair[0] closeOnDealloc:YES];
     NSFileHandle *child = [[NSFileHandle alloc] initWithFileDescriptor:pair[1] closeOnDealloc:YES];
-    NSRect rect = [button.window convertRectToScreen:[button convertRect:button.bounds toView:nil]];
     NSTask *task = [[NSTask alloc] init];
     task.executableURL = _helper;
-    task.arguments = [@[@"--panel",NSStringFromRect(rect),NSStringFromRect(button.window.screen.visibleFrame)] arrayByAddingObjectsFromArray:_launchArguments];
+    task.arguments = [@[@"--panel",NSStringFromRect(rect),NSStringFromRect(screen.visibleFrame)] arrayByAddingObjectsFromArray:_launchArguments];
     task.standardInput = child;
     task.standardOutput = _cache;
     NSError *error = nil;
     if (![task launchAndReturnError:&error]) { NSLog(@"Could not open device panel: %@",error.localizedDescription); return; }
     [child closeFile];
     _generation++;
+    _panelScreen = screen.frame;
     _panel = task;
     _link = parent;
     _pending = [NSMutableData data];

@@ -62,7 +62,11 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func showPanel() {
-        let hosting = NSHostingView(rootView: MenuContentView(model: model, perform: { [weak self] in self?.perform($0) }))
+        let top = min(anchor.minY - 2, screenFrame.maxY)
+        let availableHeight = top - screenFrame.minY
+        guard availableHeight > 0 else { NSApp.terminate(nil); return }
+        let hosting = NSHostingView(rootView: MenuContentView(model: model, maximumHeight: availableHeight,
+                                                             perform: { [weak self] in self?.perform($0) }))
         let size = hosting.fittingSize
         let panel = DevicePanel(contentRect: NSRect(origin: .zero, size: size),
                                 styleMask: [.borderless], backing: .buffered, defer: false)
@@ -82,7 +86,7 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let rect = anchor
         let screen = screenFrame
         let x = min(max(screen.minX, rect.midX - size.width / 2), screen.maxX - size.width)
-        panel.setFrameTopLeftPoint(NSPoint(x: x, y: rect.minY - 2))
+        panel.setFrameTopLeftPoint(NSPoint(x: x, y: top))
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
     }
