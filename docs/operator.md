@@ -218,7 +218,11 @@ A transport failure may have committed a request: retry the same key and credent
 
 ## Adding a running emulator on another Mac
 
-A remote registration can be added at any time. In v0.1.17-preview.1 the macOS setup window discovers local USB devices and local AVDs. Remote registration uses the operator CLI. The supported remote target is an already running Android emulator on a Mac reachable over SSH.
+The setup window supports optional remote enrollment. Click **Done** to skip it during first launch. Later choose **Add devices → Add remote Mac** from the menu bar. On the other Mac, start the AVD and enable Remote Login for its owner. Enter the SSH account and address or an existing SSH alias. If macOS asks whether Device Library may find devices on the local network, choose **Allow** to reach a Mac on your LAN. For a new host, compare the displayed SHA-256 fingerprint with the one shown by **SSH setup** on the remote Mac, then choose **Trust and connect**. Select a running AVD and click **Add**. Registered Macs can be selected again using their existing pinned identity.
+
+If SSH login has not been configured, open **SSH setup** on both Macs. On the borrowing Mac choose **Copy my public key**. On the emulator Mac, open Sharing settings, enable Remote Login for your account, paste the public key, review it and authorize SSH login to that account. The remote Mac only needs the app for this graphical pairing step when SSH is not already configured. A changed host key requires separate verification; the coordinator checks the pin on subsequent connections.
+
+The earlier v0.1.17-preview.1 download supports remote registration by CLI. For that release or scripted registration:
 
 1. On the remote Mac, enable Remote Login for the emulator's account and start the desired AVD. The local coordinator must be able to authenticate to that account noninteractively using OpenSSH. Its SSH target can be a host alias from the user's SSH config, including an alias configured for a custom port.
 2. Obtain the remote SSH **host public key** from the remote Mac through a trusted channel. For an Ed25519 host key, the public key is in `/etc/ssh/ssh_host_ed25519_key.pub`. On that Mac, `ssh-keygen -E sha256 -lf /etc/ssh/ssh_host_ed25519_key.pub` shows its SHA256 fingerprint. The coordinator checks that the key and fingerprint match and pins the key for subsequent connections.

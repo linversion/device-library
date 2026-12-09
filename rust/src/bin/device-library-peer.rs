@@ -143,6 +143,53 @@ fn probe(req: &Value) -> io::Result<Value> {
         json!({"ok":true,"online":true,"avd_identity":identity,"instance_birth":before,"adb_port":port,"extra_transports":false,"emulator_running":true}),
     )
 }
+fn catalog() -> io::Result<Vec<Value>> {
+    let roots: BTreeSet<_> = [
+        env::var_os("ANDROID_AVD_HOME").map(PathBuf::from),
+        env::var_os("HOME").map(|p| PathBuf::from(p).join(".android/avd")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|p| p.canonicalize().ok())
+    .collect();
+    let mut devices = Vec::new();
+    for root in roots {
+        for entry in fs::read_dir(root)? {
+            let path = entry?.path();
+            if path.extension().is_none_or(|ext| ext != "ini") {
+                continue;
+            }
+            let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let prop = |k: &str| {
+                text.lines()
+                    .filter_map(|l| l.split_once('='))
+                    .find(|(key, _)| key.trim() == k)
+                    .map(|(_, v)| v.trim())
+            };
+            let Some(storage) = prop("path") else {
+                continue;
+            };
+            let Ok(identity) = avd_storage::identity(Path::new(storage)) else {
+                continue;
+            };
+            let api = prop("target").and_then(|v| v.strip_prefix("android-"));
+            let caps = api.map_or_else(|| json!({}), |v| json!({"api":v}));
+            let mut row = json!({"avd_name":name,"avd_identity":identity,"capabilities":caps});
+            if let Ok(observation) = probe(&row) {
+                row["instance_birth"] = observation["instance_birth"].clone();
+                devices.push(row);
+            }
+        }
+    }
+    devices.sort_by_key(|row| row["avd_name"].as_str().unwrap_or_default().to_owned());
+    Ok(devices)
+}
+
 fn proxy(req: &Value) -> io::Result<()> {
     let expected = field(req, "birth")?.to_owned();
     let pid = expected
@@ -230,6 +277,10 @@ fn main_impl() -> io::Result<()> {
     fs::remove_file(&path)?;
     fs::remove_dir(dir)?;
     match args.get(1).map(String::as_str) {
+        Some("catalog") => {
+            println!("{}", serde_json::to_string(&catalog()?)?);
+            Ok(())
+        }
         Some("observe") => {
             println!("READY");
             io::stdout().flush()?;

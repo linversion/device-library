@@ -18,6 +18,10 @@ pub struct Cli {
 pub enum Command {
     /// Find locally attached Android phones and existing Android Virtual Devices.
     Discover,
+    /// Read a single SSH endpoint's proposed host key for operator verification.
+    RemoteHostKey { target: String },
+    /// List verified running AVDs using a previously confirmed host public key.
+    RemoteDiscover { target: String, host_key: String },
     #[command(
         about = "(operator) run the lending coordinator service in the foreground; --init creates the first ledger"
     )]

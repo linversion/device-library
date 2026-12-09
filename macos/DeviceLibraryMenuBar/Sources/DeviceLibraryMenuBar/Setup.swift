@@ -2,20 +2,28 @@ import AppKit
 import SwiftUI
 import DeviceLibraryCore
 
-private struct Candidate: Decodable, Identifiable {
+// Select the property wrapper when building with the standalone Command Line Tools SDK.
+typealias ViewState<Value> = SwiftUI.State<Value>
+
+struct Candidate: Decodable, Identifiable {
     let kind: String
     let alias: String
     let spec: [String: JSONValue]
-    var id: String { spec[kind == "physical" ? "hardware_serial" : "avd_path"]?.stringValue ?? alias }
+    var id: String {
+        if kind == "remote-emulator" {
+            return (spec["host_identity"]?.stringValue ?? "") + "/" + (spec["avd_identity"]?.stringValue ?? alias)
+        }
+        return spec[kind == "physical" ? "hardware_serial" : "avd_path"]?.stringValue ?? alias
+    }
 }
-private struct Scan: Decodable { let devices: [Candidate]; let notices: [String] }
-private struct Envelope<T: Decodable>: Decodable { let result: T }
-private struct SetupFailure: LocalizedError {
+struct Scan: Decodable { let devices: [Candidate]; let notices: [String] }
+struct Envelope<T: Decodable>: Decodable { let result: T }
+struct SetupFailure: LocalizedError {
     let errorDescription: String?
     init(_ text: String) { errorDescription = text }
 }
 
-private struct SetupClient {
+struct SetupClient {
     let cli = DeviceLibraryClient.live()
     let home = URL(fileURLWithPath: ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory())
     let runner = ProcessCommandRunner(timeout: 120)
@@ -36,7 +44,7 @@ private struct SetupClient {
             _ = try run(entry.path, [])
         }
         let existing = try cli.devices().devices.filter { $0.state != "retired" }
-        let ids = existing.compactMap { $0.spec?[$0.kind == "physical" ? "hardware_serial" : "avd_path"]?.stringValue }
+        let ids = existing.map { Candidate(kind: $0.kind, alias: $0.alias, spec: $0.spec ?? [:]).id }
         let scan = try JSONDecoder().decode(Envelope<Scan>.self, from: run(cli.cliPath, ["discover"])).result
         return (scan, Set(ids))
     }
@@ -114,7 +122,17 @@ private final class SetupModel: ObservableObject {
 
 private struct SetupView: View {
     @StateObject private var model = SetupModel()
+    @ViewState private var remote = false
     var body: some View {
+        Group {
+            if remote {
+                RemoteSetupView(client: model.client) { remote = false }
+            } else {
+                local
+            }
+        }
+    }
+    private var local: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(L10n.text("Add devices")).font(.title.bold())
             Text(L10n.text("Connect a USB device with USB debugging enabled, or choose an existing Android Studio virtual device.")).foregroundStyle(.secondary)
@@ -150,6 +168,7 @@ private struct SetupView: View {
             }.frame(maxHeight: model.notices.isEmpty && model.error.isEmpty && !model.missingTool ? 0 : 92)
             HStack {
                 Button(L10n.text("Scan again")) { model.refresh() }.disabled(model.busy)
+                Button(L10n.text("Add remote Mac")) { remote = true }.disabled(model.busy || !model.ready)
                 if model.busy { ProgressView().controlSize(.small) }
                 Spacer()
                 Button(L10n.text("Done")) { model.finish() }.disabled(model.busy || !model.ready)

@@ -76,6 +76,16 @@ fn execute(cli: Cli) -> Result<(Value, i32)> {
         }
     }
     let (cmd, mut args) = match &cli.command {
+        Command::RemoteHostKey { target } | Command::RemoteDiscover { target, .. } => {
+            if cli.test_runtime.is_some() {
+                return Err(fault("discovery_requires_local_host", 2));
+            }
+            let result = match &cli.command {
+                Command::RemoteDiscover { host_key, .. } => remote::catalog(target, host_key)?,
+                _ => remote::host_key(target)?,
+            };
+            return Ok((json!({"schema_version":1,"ok":true,"result":result}), 0));
+        }
         Command::Discover => {
             if cli.test_runtime.is_some() {
                 return Err(fault("discovery_requires_local_host", 2));

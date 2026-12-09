@@ -41,3 +41,15 @@ caffeinate -diu python3 -u macos/tests/release_acceptance.py \
 这次实机验收覆盖 Apple Silicon、本地 USB 真机和本地模拟器。Intel Mac 和远程设备需要单独验收。
 
 同日将脚本移入仓库后，从同一 DMG 和另一份空 HOME 完整复跑通过。两台设备均在界面添加并经 CLI 借还，PID `75894`、启动时间 21:57:30 和 epoch `c2c191a27c48e09aa43579310a25e9a2` 在首末检查一致。全部租约关闭，正式协调器恢复。
+
+## 远程 Mac 图形登记与借还
+
+在已解锁的 macOS 图形会话运行以下命令。测试使用一份包含远程向导的 DMG，复用当前用户的 SSH 登录授权和 Android Platform-Tools。如果 macOS 显示设备库的「查找本地网络中的设备」提示，点「允许」。正式库里需要已有一个可借、在线的同名远程 AVD，供脚本独立核对 SSH 指纹和 AVD 身份。脚本在正式协调器空闲时短暂接管，结束后恢复。
+
+```sh
+python3 macos/tests/remote_acceptance.py dist/Device-Library-remote-mac-preview.dmg --alias Android_13_Light
+```
+
+脚本从空账本启动，跳过首次配置，从菜单栏重新进入向导，核对主机指纹并点击添加。随后通过 DMG 内的 CLI 借还，检查专用 ADB 通道关闭，并等待归还后采集的新观测。仅当远程模拟器仍在线、可借且实例标识与借用前相同，验收才算通过。
+
+2026-12-09 在 Apple Silicon Mac 使用本地未公证通用预览包完成上述流程。DMG SHA-256 为 `135db00b086815e2696cea7390ba1d32cc2187b335a961c470d57140666dc71e`。从菜单栏登记 Android_13_Light 后，CLI 借还成功，账本中一个租约为 closed、两个操作均为 completed。专用转发和本地 ADB server 端口均已关闭。归还后重新通过 SSH 探测，实例标识仍为 `darwin:65726:1796801748:616708`。测试协调器未重启，正式协调器恢复后同样报告该实例在线、可借。本次复用了已有 SSH 授权。

@@ -118,6 +118,18 @@ pub fn validate(s: &Value) -> Result<()> {
         }
     }
     let target = field(s, "ssh_target")?;
+    validate_target(target)?;
+    let key = field(s, "host_key")?;
+    if key.contains(['\n', '\r']) || !key.starts_with("ssh-") {
+        return Err(err("invalid_host_key"));
+    }
+    let fingerprint = fingerprint(key)?;
+    if Some(fingerprint.as_str()) != s["host_identity"].as_str() {
+        return Err(err("host_key_does_not_match_host_identity"));
+    }
+    Ok(())
+}
+fn validate_target(target: &str) -> Result<()> {
     if target.starts_with('-')
         || !regex::Regex::new(r"^(?:[A-Za-z0-9._:-]+@)?[A-Za-z0-9._:-]+$")
             .unwrap()
@@ -125,10 +137,10 @@ pub fn validate(s: &Value) -> Result<()> {
     {
         return Err(err("invalid_ssh_target"));
     }
-    let key = field(s, "host_key")?;
-    if key.contains(['\n', '\r']) || !key.starts_with("ssh-") {
-        return Err(err("invalid_host_key"));
-    }
+    Ok(())
+}
+
+fn fingerprint(key: &str) -> Result<String> {
     let mut cmd = Command::new("ssh-keygen");
     cmd.args(["-E", "sha256", "-lf", "-"]);
     let digest = commands::run(
@@ -136,10 +148,101 @@ pub fn validate(s: &Value) -> Result<()> {
         Duration::from_secs(3),
         Some(key.as_bytes().to_vec()),
     )?;
-    if digest.split_whitespace().nth(1) != s["host_identity"].as_str() {
-        return Err(err("host_key_does_not_match_host_identity"));
+    digest
+        .split_whitespace()
+        .nth(1)
+        .map(str::to_owned)
+        .ok_or_else(|| err("invalid_host_key"))
+}
+
+pub fn host_key(target: &str) -> Result<Value> {
+    validate_target(target)?;
+    let config = commands::output("ssh", &["-G", target])?;
+    let option = |name: &str| {
+        config.lines().find_map(|l| {
+            l.split_once(' ')
+                .filter(|(k, _)| *k == name)
+                .map(|(_, v)| v.trim())
+        })
+    };
+    let host = option("hostname").ok_or_else(|| err("invalid_ssh_target"))?;
+    let port = option("port")
+        .and_then(|p| p.parse::<u16>().ok())
+        .ok_or_else(|| err("invalid_ssh_port"))?;
+    validate_target(host)?;
+    let lines = commands::output(
+        "ssh-keyscan",
+        &[
+            "-T",
+            "5",
+            "-p",
+            &port.to_string(),
+            "-t",
+            "ed25519,rsa",
+            host,
+        ],
+    )
+    .map_err(|_| err("remote_login_unreachable"))?;
+    let keys: Vec<_> = lines
+        .lines()
+        .filter_map(|line| {
+            let mut cols = line.split_whitespace();
+            cols.next()?;
+            let kind = cols.next()?;
+            if !matches!(kind, "ssh-ed25519" | "ssh-rsa") {
+                return None;
+            }
+            Some(format!("{} {}", kind, cols.next()?))
+        })
+        .collect();
+    let key = keys
+        .iter()
+        .find(|k| k.starts_with("ssh-ed25519 "))
+        .or(keys.first())
+        .ok_or_else(|| err("remote_login_unreachable"))?;
+    Ok(json!({"ssh_target":target,"host_key":key,"host_identity":fingerprint(key)?}))
+}
+
+pub fn catalog(target: &str, key: &str) -> Result<Value> {
+    validate_target(target)?;
+    let host = json!({"ssh_target":target,"host_key":key,"host_identity":fingerprint(key)?});
+    if key.contains(['\r', '\n']) || !key.starts_with("ssh-") {
+        return Err(err("invalid_host_key"));
     }
-    Ok(())
+    let dir = std::env::temp_dir().join(format!("dl-catalog-{}", random_id(12)?));
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let result = (|| {
+        let path = known(&host, &dir)?;
+        let mut c = ssh(
+            &host,
+            &path,
+            &[
+                "-o".into(),
+                "ClearAllForwardings=yes".into(),
+                "-o".into(),
+                "ControlPath=none".into(),
+            ],
+        )?;
+        let peer =
+            launch_peer(&mut c, &["catalog"]).map_err(|_| err("remote_auth_or_peer_failed"))?;
+        let line = peer
+            .output
+            .recv_timeout(Duration::from_secs(25))
+            .map_err(|_| err("remote_auth_or_peer_failed"))?;
+        let rows: Vec<Value> = serde_json::from_str(&line)?;
+        let mut devices = Vec::new();
+        for row in rows {
+            let name = field(&row, "avd_name")?;
+            let mut spec = host.clone();
+            spec["avd_name"] = json!(name);
+            spec["avd_identity"] = json!(field(&row, "avd_identity")?);
+            spec["capabilities"] = row["capabilities"].clone();
+            devices.push(json!({"kind":"remote-emulator","alias":name,"spec":spec,"instance_birth":row["instance_birth"]}));
+        }
+        Ok(json!({"devices":devices,"notices":[]}))
+    })();
+    let _ = fs::remove_dir_all(dir);
+    result
 }
 fn known(s: &Value, root: &Path) -> Result<PathBuf> {
     safe_dir(root)?;
@@ -173,6 +276,11 @@ fn ssh(s: &Value, known: &Path, extra: &[String]) -> Result<Command> {
         "ConnectTimeout=5",
         "-o",
     ])
+    .arg(format!(
+        "HostKeyAlias={}",
+        field(s, "ssh_target")?.rsplit('@').next().unwrap()
+    ))
+    .arg("-o")
     .arg(format!("UserKnownHostsFile=\"{}\"", known.display()))
     .args(extra)
     .arg(field(s, "ssh_target")?);
@@ -202,7 +310,9 @@ fn reap(child: &mut Child) {
 fn launch_peer(c: &mut Command, args: &[&str]) -> Result<PeerSession> {
     use std::io::Read;
     // A universal sibling is preferred when the two Macs differ in architecture.
-    let sibling = std::env::current_exe()?.with_file_name("device-library-peer");
+    let sibling = std::env::current_exe()?
+        .canonicalize()?
+        .with_file_name("device-library-peer");
     let universal = sibling.with_file_name("device-library-peer-universal");
     let mut file = fs::File::open(if universal.is_file() {
         universal
@@ -601,5 +711,32 @@ impl Drop for Channel {
         self.close();
         let _ = fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700));
         let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(test)]
+mod onboarding_tests {
+    use super::*;
+
+    #[test]
+    fn discovery_is_pinned_and_leases_keep_their_own_control_socket() {
+        let spec = json!({"ssh_target":"user@lab-alias"});
+        for control in ["ControlPath=none", "ControlPath=/tmp/lease/control"] {
+            let command =
+                ssh(&spec, Path::new("/tmp/pin"), &["-o".into(), control.into()]).unwrap();
+            let args = command
+                .get_args()
+                .map(|s| s.to_string_lossy())
+                .collect::<Vec<_>>();
+            assert!(args.iter().any(|s| s == "HostKeyAlias=lab-alias"));
+            assert!(args.iter().any(|s| s == "StrictHostKeyChecking=yes"));
+            assert_eq!(
+                args.iter()
+                    .filter(|s| s.starts_with("ControlPath="))
+                    .map(|s| s.as_ref())
+                    .collect::<Vec<_>>(),
+                [control]
+            );
+        }
     }
 }
