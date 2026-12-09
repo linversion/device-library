@@ -3,6 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "DeviceLibraryMenuBar",
+    defaultLocalization: "en",
     platforms: [.macOS(.v13)],
     targets: [
         .target(
@@ -12,7 +13,8 @@ let package = Package(
         .executableTarget(
             name: "DeviceLibraryMenuBar",
             dependencies: ["DeviceLibraryCore"],
-            path: "Sources/DeviceLibraryMenuBar"
+            path: "Sources/DeviceLibraryMenuBar",
+            resources: [.process("Icons"), .process("Localization")]
         ),
         .executableTarget(
             name: "DeviceLibraryCoreChecks",

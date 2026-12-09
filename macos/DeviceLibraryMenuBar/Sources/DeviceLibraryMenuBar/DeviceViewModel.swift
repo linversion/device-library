@@ -17,7 +17,6 @@ final class DeviceViewModel: ObservableObject {
     @Published private(set) var isRefreshing = false
     @Published private(set) var reconcilingIDs: Set<String> = []
     @Published var actionMessages: [String: ActionMessage] = [:]
-    @Published var reconcileCandidate: Device?
 
     let client: DeviceLibraryClient
     let operatorCredentialAvailable: Bool
@@ -73,14 +72,7 @@ final class DeviceViewModel: ObservableObject {
     var menuBarSymbol: String {
         if !anomalies.isEmpty { return "exclamationmark.triangle.fill" }
         if lastError != nil || serviceDegraded { return "exclamationmark.circle" }
-        return "iphone"
-    }
-
-    var headline: String {
-        if let error = lastError { return error }
-        if !anomalies.isEmpty { return "\(anomalies.count) 台设备异常" }
-        if serviceDegraded { return "协调器状态降级" }
-        return "全部正常"
+        return "square.on.square"
     }
 
     /// Latest anomaly explanation for a device: the lease attention record
@@ -89,7 +81,7 @@ final class DeviceViewModel: ObservableObject {
         if let attention = device.attention {
             var parts: [String] = []
             if let reason = attention.reason { parts.append(reason) }
-            if let borrower = attention.borrower { parts.append("借用人: \(borrower)") }
+            if let borrower = attention.borrower { parts.append(L10n.format("Borrower: %@", borrower)) }
             return parts.isEmpty ? attention.message : parts.joined(separator: " · ")
         }
         return doctor?.isolationReason(for: device.id)
@@ -113,19 +105,7 @@ final class DeviceViewModel: ObservableObject {
         }
     }
 
-    /// Ask for confirmation; the actual reconcile runs in
-    /// `confirmReconcile()` once the operator attests in the dialog.
-    func requestReconcile(_ device: Device) {
-        reconcileCandidate = device
-    }
-
-    /// Run the reconcile for the device captured when the confirmation
-    /// dialog was presented. The device arrives by value: the dialog's
-    /// isPresented binding clears `reconcileCandidate` on dismissal, which
-    /// happens before the button's Task executes, so re-reading it here
-    /// would always find nil and silently skip the reconcile.
-    func confirmReconcile(_ device: Device) async {
-        reconcileCandidate = nil
+    func reconcile(_ device: Device) async {
         guard !reconcilingIDs.contains(device.id) else { return }
         reconcilingIDs.insert(device.id)
         defer { reconcilingIDs.remove(device.id) }
@@ -135,11 +115,11 @@ final class DeviceViewModel: ObservableObject {
             if result.complete == false {
                 actionMessages[device.id] = ActionMessage(
                     succeeded: false,
-                    text: "协调器未能完成观测,设备状态未变: \(result.reason ?? "未知原因")")
+                    text: L10n.format("Observation incomplete. Device state unchanged: %@", result.reason ?? L10n.text("Unknown reason")))
             } else {
                 actionMessages[device.id] = ActionMessage(
                     succeeded: true,
-                    text: "已提交解除异常,当前状态: \(DevicePresenter.stateLabel(result.state ?? "unknown"))")
+                    text: L10n.format("Recovery submitted. Current state: %@", DevicePresenter.stateLabel(result.state ?? "unknown")))
             }
         } catch {
             actionMessages[device.id] = ActionMessage(succeeded: false, text: Self.describe(error))
@@ -156,24 +136,24 @@ final class DeviceViewModel: ObservableObject {
     static func describe(_ error: Error) -> String {
         switch error {
         case DeviceLibraryError.cliNotFound(let searched):
-            return "找不到 device-library CLI(已搜索: \(searched.joined(separator: ", ")))"
+            return L10n.format("device-library CLI not found (searched %@)", searched.joined(separator: ", "))
         case DeviceLibraryError.operatorCredentialMissing(let path):
-            return "缺少操作员凭据: \(path)"
+            return L10n.format("Missing operator credential: %@", path)
         case DeviceLibraryError.commandFailed(let failure):
             switch failure {
             case .executableNotFound(let path):
-                return "CLI 不可执行: \(path)"
+                return L10n.format("CLI is not executable: %@", path)
             case .launchFailed(let message):
-                return "CLI 启动失败: \(message)"
+                return L10n.format("CLI launch failed: %@", message)
             case .timedOut(let seconds):
-                return "CLI 调用超时(\(Int(seconds))s)"
+                return L10n.format("CLI timed out after %ld s", Int(seconds))
             }
         case DeviceLibraryError.nonZeroExit(let code, let stderr):
-            return "CLI 退出码 \(code)\(stderr.isEmpty ? "" : ": \(stderr)")"
+            return L10n.format("CLI exited with code %d%@", code, stderr.isEmpty ? "" : ": "+stderr)
         case DeviceLibraryError.serverRefused(let reason, let code):
-            return "协调器拒绝: \(reason)\(code.map { " (exit \($0))" } ?? "")"
+            return L10n.format("Coordinator refused: %@%@", reason, code.map { L10n.format(" (exit %d)", $0) } ?? "")
         case DeviceLibraryError.invalidResponse(let detail):
-            return "无法解析 CLI 输出: \(detail)"
+            return L10n.format("Invalid CLI response: %@", detail)
         default:
             return String(describing: error)
         }
@@ -185,32 +165,31 @@ final class DeviceViewModel: ObservableObject {
 enum DevicePresenter {
     static func stateLabel(_ state: String) -> String {
         switch state {
-        case "available": return "可用"
-        case "loaned": return "被借用"
-        case "quarantined": return "被隔离"
-        case "offline": return "离线"
-        case "preparing": return "准备中"
-        case "returning": return "归还中"
-        case "retired": return "已退役"
+        case "available": return L10n.text("Available")
+        case "loaned": return L10n.text("On loan")
+        case "quarantined": return L10n.text("Quarantined")
+        case "offline": return L10n.text("Offline")
+        case "preparing": return L10n.text("Preparing")
+        case "returning": return L10n.text("Returning")
+        case "unknown": return L10n.text("Unknown")
+        case "retired": return L10n.text("Retired")
         default: return state
         }
     }
 
     static func kindLabel(_ kind: String) -> String {
         switch kind {
-        case "emulator": return "模拟器"
-        case "physical": return "真机"
+        case "emulator": return L10n.text("Local emulator")
+        case "physical": return L10n.text("Local device")
+        case "remote-emulator": return L10n.text("Remote emulator")
+        case "remote-physical": return L10n.text("Remote device")
         default: return kind
         }
     }
 
-    static func kindSymbol(_ kind: String) -> String {
-        kind == "physical" ? "iphone" : "desktopcomputer"
-    }
-
     /// Menu label for the borrower purpose tag; unlabeled loans read 未标注.
     static func taskLabel(_ task: String?) -> String {
-        guard let task, !task.isEmpty else { return "未标注" }
+        guard let task, !task.isEmpty else { return L10n.text("Unspecified") }
         return task
     }
 }

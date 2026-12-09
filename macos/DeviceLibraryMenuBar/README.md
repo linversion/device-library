@@ -6,11 +6,11 @@ macOS 菜单栏常驻小应用，用来查看本机 device-library 协调器管�
 
 ## 功能
 
-- 菜单栏图标反映总体状态：正常（手机图标）、有异常设备（红色警告三角）、服务不可达/降级（感叹号圆圈）。
+- 菜单栏图标反映总体状态：正常（叠放设备图标）、有异常设备（红色警告三角）、服务不可达/降级（感叹号圆圈）。
 - 点击图标展开设备列表：每台设备显示名称、类型（模拟器/真机）、状态（可用/被借用/被隔离/离线/准备中/归还中）、在线情况与序列号、API level。
 - 每台设备旁显示借用时填写的用途标签（`borrow --task`，来自协调器 claims 中透出的 `task` 字段）：正在做啥一眼可见；未填写时显示「未标注」。
 - 异常设备（被隔离或租约需要人工介入）高亮显示，并给出最近异常原因（租约 attention 记录或协调器的隔离原因）。
-- 异常设备上提供「解除异常」按钮：弹确认框后调用设备库正式操作员命令，并回读结果显示成功/失败原因；成功后自动刷新列表。
+- 异常设备上提供「解除隔离」按钮：点击即调用设备库正式操作员命令，并回读结果显示成功/失败原因；成功后自动刷新列表。
 - 手动刷新按钮 + 每 30 秒自动刷新。
 
 ## 数据来源
@@ -26,7 +26,7 @@ macOS 菜单栏常驻小应用，用来查看本机 device-library 协调器管�
 
 - 读取设备列表/健康：`device-library` CLI 对本机 OS 用户可读，无需凭据。
 - 解除异常：需要操作员凭据文件。默认从 `~/.device-library-runtime/operator.credential` 读取（可用环境变量 `DEVICE_LIBRARY_OPERATOR_CREDENTIAL` 覆盖）。应用只引用路径，凭据内容由 CLI 自行读取，不会硬编码或复制 secret。凭据缺失时按钮置灰并提示。
-- 点击「解除异常」即代表操作员确认：该设备上的旧客户端直接操作已全部停止、旧协调器子进程已全部结束。确认前请人工核实。
+- 点击「解除隔离」即代表操作员确认：该设备上的旧客户端直接操作已全部停止、旧协调器子进程已全部结束。确认前请人工核实。
 - CLI 路径解析顺序：`DEVICE_LIBRARY_CLI` 环境变量 → `~/.local/bin/device-library` → `/opt/homebrew/bin/device-library` → `/usr/local/bin/device-library` → `PATH`。
 
 ## 构建与运行
@@ -42,7 +42,7 @@ swift run DeviceLibraryMenuBar   # 直接运行（菜单栏出现图标）
 
 脚本会在包目录前台执行 `swift run --disable-keychain --disable-netrc DeviceLibraryMenuBar`。首次运行或源代码改变后，Swift 可能需要编译；菜单栏应用退出前，启动命令会占用当前终端。如果进程查询失败或找不到 Swift，脚本会报告错误并返回非零状态。
 
-也可以 `swift build -c release` 后把 `.build/release/DeviceLibraryMenuBar` 拷到 `~/Applications` 之类的位置长期使用；如需开机自启，把它加入「系统设置 → 登录项」。
+也可以 `swift build -c release` 后把 `.build/release/DeviceLibraryMenuBar` 和同目录的 `DeviceLibraryMenuBar_DeviceLibraryMenuBar.bundle` 一起拷到 `~/Applications` 之类的位置长期使用；如需开机自启，把它加入「系统设置 → 登录项」。
 
 ## 验证
 
