@@ -14,7 +14,7 @@
     NSURL *_helper;
     NSArray<NSString *> *_launchArguments;
     NSTimer *_timer;
-    NSTask *_panel;
+    NSTask *_panel, *_setup;
     NSFileHandle *_link, *_cache;
     NSMutableData *_pending;
     NSMutableDictionary *_messages;
@@ -51,7 +51,17 @@ static NSString *cliPath(void) {
         _launchArguments = [args subarrayWithRange:NSMakeRange(2, args.count - 2)];
     }
     if (!_helper) { [NSApp terminate:nil]; return; }
-    _cli = cliPath();
+    NSString *bundledCLI = [[_helper URLByDeletingLastPathComponent] URLByAppendingPathComponent:@"device-library"].path;
+    if (bundled && [NSFileManager.defaultManager isExecutableFileAtPath:bundledCLI]) {
+        setenv("DEVICE_LIBRARY_CLI", bundledCLI.fileSystemRepresentation, 1);
+        NSString *home = NSProcessInfo.processInfo.environment[@"HOME"] ?: NSHomeDirectory();
+        NSString *sdk = NSProcessInfo.processInfo.environment[@"ANDROID_HOME"] ?: NSProcessInfo.processInfo.environment[@"ANDROID_SDK_ROOT"] ?: [home stringByAppendingPathComponent:@"Library/Android/sdk"];
+        NSString *path = [NSString stringWithFormat:@"%@/platform-tools:%@/.local/bin:/opt/homebrew/bin:/usr/local/bin:%@",sdk, home, NSProcessInfo.processInfo.environment[@"PATH"] ?: @"/usr/bin:/bin"];
+        setenv("PATH", path.fileSystemRepresentation, 1);
+        setenv("ANDROID_HOME", sdk.fileSystemRepresentation, 1);
+        _cli = bundledCLI;
+        if (![NSFileManager.defaultManager fileExistsAtPath:[home stringByAppendingPathComponent:@".device-library-runtime/setup-complete"]]) [self openSetup];
+    } else { _cli = cliPath(); }
     _busy = [NSMutableSet set];
     _messages = [NSMutableDictionary dictionary];
     [self installItem];
@@ -61,6 +71,17 @@ static NSString *cliPath(void) {
         name:NSWorkspaceDidWakeNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(restoreItem:)
         name:NSApplicationDidChangeScreenParametersNotification object:nil];
+}
+
+- (void)openSetup {
+    if (_setup.running) {
+        [[NSRunningApplication runningApplicationWithProcessIdentifier:_setup.processIdentifier] activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+        return;
+    }
+    _setup = [[NSTask alloc] init];
+    _setup.executableURL = _helper;
+    _setup.arguments = @[@"--setup"];
+    [_setup launchAndReturnError:nil];
 }
 
 - (void)restoreItem:(NSNotification *)note {
@@ -172,6 +193,7 @@ static NSString *cliPath(void) {
 - (void)event:(NSDictionary *)event {
     NSString *action = event[@"action"];
     if ([action isEqual:@"status"]) [self display:event[@"status"]];
+    if ([action isEqual:@"setup"]) [self openSetup];
     if ([action isEqual:@"quit"]) [NSApp terminate:nil];
     if (![action isEqual:@"release"]) return;
     NSString *device = event[@"id"];

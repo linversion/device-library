@@ -7,6 +7,12 @@ enum PanelMain {
     static func main() async {
         let args = CommandLine.arguments
         switch args.dropFirst().first {
+        case "--setup":
+            let app = NSApplication.shared
+            let delegate = SetupWindow()
+            app.setActivationPolicy(.regular)
+            app.delegate = delegate
+            withExtendedLifetime(delegate) { app.run() }
         case "--panel" where args.count >= 4:
             let app = NSApplication.shared
             let delegate = PanelApp(anchor: NSRectFromString(args[2]), screenFrame: NSRectFromString(args[3]))

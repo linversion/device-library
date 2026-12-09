@@ -44,6 +44,12 @@ fn volume_id(path: &Path) -> std::io::Result<String> {
 fn volume_id(_: &Path) -> std::io::Result<String> {
     Err(invalid("AVD v2 storage identity cannot be verified"))
 }
+pub fn identity(path: &Path) -> std::io::Result<String> {
+    let inode = path.metadata()?.ino();
+    let digest = Sha256::digest(fs::read(path.join("config.ini"))?);
+    Ok(format!("v2:{}:{inode}:{digest:x}", volume_id(path)?))
+}
+
 pub fn verify(name: &str, original: &Path, recorded: &str) -> std::io::Result<()> {
     let path = original.canonicalize()?;
     if recorded.starts_with("v2:") && original != path {

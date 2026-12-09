@@ -2,6 +2,7 @@ mod android;
 mod args;
 mod avd_storage;
 mod commands;
+mod discovery;
 mod fixture;
 mod host;
 mod inventory;
@@ -75,6 +76,15 @@ fn execute(cli: Cli) -> Result<(Value, i32)> {
         }
     }
     let (cmd, mut args) = match &cli.command {
+        Command::Discover => {
+            if cli.test_runtime.is_some() {
+                return Err(fault("discovery_requires_local_host", 2));
+            }
+            return Ok((
+                json!({"schema_version":1,"ok":true,"result":discovery::scan()?}),
+                0,
+            ));
+        }
         Command::Serve(_) => unreachable!(),
         Command::Restore(a) => {
             return Ok((

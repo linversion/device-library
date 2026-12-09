@@ -7,6 +7,14 @@
 
 macOS CLI 和协调器使用 Rust 实现。仓库保留 Python 兼容版本。借用方用租约授予的显式 selector（设备序列号/AVD 名）**直接用自己的 sim-use（默认）或 adb** 操作设备；协调器只负责借出、容量核算、归还交接和受限恢复，永不代理你的操作。
 
+## macOS 图形安装
+
+1. 下载 [macOS 通用预览包](https://github.com/linversion/device-library/releases/download/v0.1.17-preview.1/Device-Library-macOS-universal.dmg)。此版本采用临时签名，**未经 Apple 公证**。如果系统拦截，核对下载来源后，可在「系统设置 → 隐私与安全性」选择「仍要打开」。
+2. 打开 DMG，把 **Device Library** 拖入「应用程序」，再打开安装后的应用。首次配置窗口会启动本地协调器，或连接已有设备库。
+3. 插入手机并在手机上允许 USB 调试，或先在 Android Studio 的设备管理器中创建 AVD。对要纳管的设备点「添加」，然后点「完成」。以后可以从菜单栏「添加设备」重新进入。
+
+支持 macOS 13 及以上。请通过 Android Studio 的 SDK 管理器安装 Android SDK Platform-Tools；本地模拟器还需要 Android Emulator 和系统镜像。配置窗口可以从 Google 下载 Android CLI。默认 SDK 位置为 `~/Library/Android/sdk`。Agent 可直接调用 `~/.local/bin/device-library`；该路径上已有的 CLI 会保留。
+
 ## 工作原理
 
 1. **借用** —— `device-library borrow` 排队或激活一份 30 分钟租约，返回绑定你属主进程的独占操作 selector。
@@ -14,7 +22,7 @@ macOS CLI 和协调器使用 Rust 实现。仓库保留 Python 兼容版本。�
 3. **归还** —— `device-library return LEASE_ID --stopped` 声明你的所有操作已停止并关闭租约。健康且在线的模拟器会继续保持可借用 30 分钟，匹配的下一个借用方可直接复用；超时仍空闲时才会关闭模拟器。
 4. **故障安全** —— 每台主机一个协调器，SQLite 账本为唯一事实来源，epoch/lease fence 使过期租约失效。可信观测确认模拟器已离线且没有对应进程后，系统可自动解除隔离；`unknown` 操作持续未知超过 24 小时后，才不再阻挡自动解除。正在开机或在线、进程仍在、设备身份变化、来源不明或外来占用以及真机仍需运维确认；`prepared`、`running`、`waiting` 操作仍会阻挡自动解除。
 
-## 30 秒上手
+## 从源码构建与使用 CLI
 
 ```sh
 # 1. 安装

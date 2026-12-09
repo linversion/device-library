@@ -10,6 +10,14 @@ English | [中文](README.zh-CN.md)
 The macOS CLI and coordinator are implemented in Rust. The Python package remains available for compatibility.
 Borrowers operate devices **directly with sim-use (default) or adb**, using the explicit selector granted by an active lease. The coordinator provides lending, capacity accounting, return handshakes and narrowly scoped recovery.
 
+## Install on macOS
+
+1. Download the [universal macOS preview](https://github.com/linversion/device-library/releases/download/v0.1.17-preview.1/Device-Library-macOS-universal.dmg). This preview is ad-hoc signed and **not notarized**. If Gatekeeper blocks it, review the download and use **System Settings → Privacy & Security → Open Anyway** if you trust it.
+2. Open the DMG, drag **Device Library** to Applications, then launch that copy. The setup window starts the local coordinator or connects to your existing library.
+3. Connect a USB phone and accept its USB debugging prompt, or create an AVD in Android Studio's Device Manager. Click **Add** beside each device, then **Done**. Reopen **Add devices** from the menu bar at any time.
+
+Requires macOS 13+ and Android SDK Platform-Tools. For local emulators, install the Android Emulator component and a system image in Android Studio. Setup can download Google's Android CLI. The default SDK location is `~/Library/Android/sdk`. Agents can invoke `~/.local/bin/device-library` directly. Setup preserves an existing CLI at that location.
+
 ## How it works
 
 1. **Borrow** — `device-library borrow` queues or activates a 30-minute lease and returns an exclusive operation selector (the device serial/avd name) bound to your owner process.
@@ -17,7 +25,7 @@ Borrowers operate devices **directly with sim-use (default) or adb**, using the 
 3. **Return** — `device-library return LEASE_ID --stopped` attests all your actions stopped and closes the lease. A healthy online emulator stays available and warm for 30 minutes so the next matching borrower can reuse it; an idle emulator is stopped after that window.
 4. **Fail safe** — one coordinator per host, a SQLite ledger as the source of truth, and epoch/lease fences that invalidate stale loans. A trusted observation can automatically release an offline emulator after confirming no process remains; an `unknown` operation stops blocking this release only after it has remained unknown for more than 24 hours. Booting or online emulators, live processes, identity changes, unknown/foreign occupancy and physical devices still require operator confirmation; `prepared`, `running` and `waiting` operations continue to block automatic release.
 
-## 30-second start
+## Build from source and use the CLI
 
 ```sh
 # 1. Install

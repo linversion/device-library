@@ -28,7 +28,7 @@ struct PanelEvent: Encodable {
 }
 
 enum PanelAction {
-    case refresh, release(String), quit
+    case setup, refresh, release(String), quit
 }
 
 /// Private inherited pipes. Read and write off the UI thread, in wire order.

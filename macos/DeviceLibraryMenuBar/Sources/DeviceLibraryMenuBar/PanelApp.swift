@@ -39,6 +39,7 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         switch action {
         case .release(let id): connection.send(PanelEvent(action: "release", id: id))
         case .refresh: Task { await refresh() }
+        case .setup: connection.send(PanelEvent(action: "setup"))
         case .quit: connection.send(PanelEvent(action: "quit"))
         }
     }

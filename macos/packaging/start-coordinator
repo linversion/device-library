@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+bin=$(cd "$(dirname "$0")" && pwd -P)
+manifest="$HOME/.device-library-runtime/library.json"
+if [ -e "$manifest" ]; then
+    data=$(/usr/bin/plutil -extract data_dir raw "$manifest")
+    exec "$bin/device-library" serve --data-dir "$data"
+fi
+exec "$bin/device-library" serve --init

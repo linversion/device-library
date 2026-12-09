@@ -136,6 +136,8 @@ struct MenuContentView: View {
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
             Spacer()
+            Button(L10n.text("Add devices")) { perform(.setup) }
+                .buttonStyle(.borderless).font(.caption)
             Button(L10n.text("Quit")) {
                 perform(.quit)
             }

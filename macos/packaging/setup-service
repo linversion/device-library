@@ -1,0 +1,45 @@
+#!/bin/sh
+# Called by the setup window after the user has installed the app.
+set -eu
+umask 077
+bin=$(cd "$(dirname "$0")" && pwd -P)
+cli="$bin/device-library"
+case "$bin" in "/Volumes/Device Library Preview"*/*|*/AppTranslocation/*) echo "Move Device Library to Applications, then open it again." >&2; exit 1;; esac
+mkdir -p "$HOME/.local/bin"
+link="$HOME/.local/bin/device-library"
+if [ ! -e "$link" ] && [ ! -L "$link" ]; then ln -s "$cli" "$link"; fi
+if "$cli" menu-status >/dev/null 2>&1; then exit 0; fi
+label=org.devicelibrary.coordinator
+domain="gui/$(id -u)"
+plist="$HOME/Library/LaunchAgents/$label.plist"
+if launchctl print "$domain/com.device-library.coordinator" >/dev/null 2>&1; then
+    echo "The existing coordinator is unavailable. Check its service before starting setup again." >&2
+    exit 1
+fi
+if ! launchctl print "$domain/$label" >/dev/null 2>&1; then
+    mkdir -p "$(dirname "$plist")"
+    temp=$(mktemp "$plist.XXXXXX")
+    trap 'rm -f "$temp"' EXIT
+    plutil -create xml1 "$temp"
+    plutil -insert Label -string "$label" "$temp"
+    plutil -insert ProgramArguments -array "$temp"
+    plutil -insert ProgramArguments.0 -string "$bin/start-coordinator" "$temp"
+    plutil -insert EnvironmentVariables -dictionary "$temp"
+    for key in HOME PATH ANDROID_HOME ANDROID_AVD_HOME ANDROID_USER_HOME; do
+        val=$(printenv "$key" || true)
+        if [ -n "$val" ]; then plutil -insert "EnvironmentVariables.$key" -string "$val" "$temp"; fi
+    done
+    plutil -insert RunAtLoad -bool true "$temp"
+    plutil -insert KeepAlive -dictionary "$temp"
+    plutil -insert KeepAlive.SuccessfulExit -bool false "$temp"
+    mv "$temp" "$plist"
+    launchctl bootstrap "$domain" "$plist"
+else
+    launchctl kickstart "$domain/$label"
+fi
+for step in $(seq 1 40); do
+    if "$cli" menu-status >/dev/null 2>&1; then exit 0; fi
+    sleep .25
+done
+echo "The coordinator could not open its library. Existing data has been preserved." >&2
+exit 1

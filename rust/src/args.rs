@@ -16,6 +16,8 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Find locally attached Android phones and existing Android Virtual Devices.
+    Discover,
     #[command(
         about = "(operator) run the lending coordinator service in the foreground; --init creates the first ledger"
     )]

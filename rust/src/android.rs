@@ -27,7 +27,7 @@ pub fn adb(obs: &Value, args: &[&str]) -> Result<String> {
     argv.extend(args);
     output("adb", &argv)
 }
-fn transports() -> Result<Vec<Value>> {
+pub(crate) fn transports() -> Result<Vec<Value>> {
     let raw = output("adb", &["devices", "-l"])?;
     let mut lines = raw.lines();
     if !lines
@@ -49,7 +49,7 @@ fn transports() -> Result<Vec<Value>> {
                 return Err(invalid("duplicate adb serial"));
             }
             let transport = words.find_map(|s| s.strip_prefix("transport_id:"));
-            Ok(json!({"serial":serial,"online":status=="device","transport":transport}))
+            Ok(json!({"serial":serial,"online":status=="device","status":status,"transport":transport}))
         })
         .collect()
 }
