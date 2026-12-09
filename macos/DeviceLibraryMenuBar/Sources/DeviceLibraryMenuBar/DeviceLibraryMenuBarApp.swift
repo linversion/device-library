@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Darwin
 import DeviceLibraryCore
 import SwiftUI
 
@@ -9,6 +10,7 @@ final class DeviceLibraryMenuBarApp: NSObject, NSApplicationDelegate, NSWindowDe
     private var statusItem: NSStatusItem!
     private lazy var model = DeviceViewModel(client: .live())
     private var statusObservation: AnyCancellable?
+    private var displayedSymbol: String?
     private var panel: NSPanel?
 
     static func main() {
@@ -27,9 +29,10 @@ final class DeviceLibraryMenuBarApp: NSObject, NSApplicationDelegate, NSWindowDe
     }
 
     private func updateIcon(_ symbol: String) {
-        let button = statusItem.button
-        guard button?.image?.name() != symbol else { return }
-        button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: L10n.text("Device Library"))
+        guard displayedSymbol != symbol, let button = statusItem.button,
+              let image = NSImage(systemSymbolName: symbol, accessibilityDescription: L10n.text("Device Library")) else { return }
+        button.image = image
+        displayedSymbol = symbol
     }
 
     @objc private func togglePanel() {
@@ -77,8 +80,16 @@ final class DeviceLibraryMenuBarApp: NSObject, NSApplicationDelegate, NSWindowDe
     }
 
     func windowWillClose(_ notification: Notification) {
-        panel?.delegate = nil
+        guard let closing = notification.object as? NSPanel, closing === panel else { return }
+        closing.delegate = nil
+        closing.contentView = nil
         panel = nil
+
+        // AppKit drains the close event's autorelease pool before the next turn.
+        DispatchQueue.main.async { [weak self] in
+            guard self?.panel == nil else { return }
+            malloc_zone_pressure_relief(nil, 0)
+        }
     }
 }
 
