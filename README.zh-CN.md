@@ -15,6 +15,8 @@ macOS CLI 和协调器使用 Rust 实现。仓库保留 Python 兼容版本。�
 
 支持 macOS 13 及以上。请通过 Android Studio 的 SDK 管理器安装 Android SDK Platform-Tools；本地模拟器还需要 Android Emulator 和系统镜像。配置窗口可以从 Google 下载 Android CLI。默认 SDK 位置为 `~/Library/Android/sdk`。Agent 可直接调用 `~/.local/bin/device-library`；该路径上已有的 CLI 会保留。
 
+首次配置或后续均可通过 CLI [添加远程 Mac 上已运行的模拟器](docs/operator.md#adding-a-running-emulator-on-another-mac)。
+
 ## 工作原理
 
 1. **借用** —— `device-library borrow` 排队或激活一份 30 分钟租约，返回绑定你属主进程的独占操作 selector。

@@ -93,3 +93,5 @@ swift run DeviceLibraryCoreChecks   # 20 项检查，全部通过退出码 0
 从仓库根目录运行 `./macos/package-preview.sh`。需要 Xcode Command Line Tools、SwiftPM，以及已经添加 Apple Silicon 和 Intel Darwin 目标的 Rust 工具链。产物位于 `dist/`，包含通用 DMG 和 SHA-256 校验文件。该脚本使用临时签名；发布的预览包没有 Apple 公证。
 
 首次打开时，如果已有协调器可用，向导直接连接它。新安装会在当前用户的 LaunchAgents 中创建 `org.devicelibrary.coordinator.plist`，使用同一用户的私有运行目录和账本。服务再次启动时沿用清单所记录的数据目录。菜单栏收起或退出后，协调器仍能响应 agent 借还。
+
+发布包的图形验收、复跑命令及实机结果见 [macOS 发布包验收](../tests/README.md)。

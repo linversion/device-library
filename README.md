@@ -18,6 +18,8 @@ Borrowers operate devices **directly with sim-use (default) or adb**, using the 
 
 Requires macOS 13+ and Android SDK Platform-Tools. For local emulators, install the Android Emulator component and a system image in Android Studio. Setup can download Google's Android CLI. The default SDK location is `~/Library/Android/sdk`. Agents can invoke `~/.local/bin/device-library` directly. Setup preserves an existing CLI at that location.
 
+At any time you can [register a running emulator on another Mac](docs/operator.md#adding-a-running-emulator-on-another-mac) using the operator CLI.
+
 ## How it works
 
 1. **Borrow** — `device-library borrow` queues or activates a 30-minute lease and returns an exclusive operation selector (the device serial/avd name) bound to your owner process.

@@ -215,3 +215,31 @@ This is application-level auditing, not tamper-proof evidence against the same O
 0 success · 2 invalid input/protocol/conflict · 3 queued/preparing/return pending/wait elapsed · 4 unauthorized or expired/fenced ·
 5 quarantine/policy failure · 6 service/persistence/singleton failure · 7 disconnected result unknown.
 A transport failure may have committed a request: retry the same key and credential.
+
+## Adding a running emulator on another Mac
+
+A remote registration can be added at any time. In v0.1.17-preview.1 the macOS setup window discovers local USB devices and local AVDs. Remote registration uses the operator CLI. The supported remote target is an already running Android emulator on a Mac reachable over SSH.
+
+1. On the remote Mac, enable Remote Login for the emulator's account and start the desired AVD. The local coordinator must be able to authenticate to that account noninteractively using OpenSSH. Its SSH target can be a host alias from the user's SSH config, including an alias configured for a custom port.
+2. Obtain the remote SSH **host public key** from the remote Mac through a trusted channel. For an Ed25519 host key, the public key is in `/etc/ssh/ssh_host_ed25519_key.pub`. On that Mac, `ssh-keygen -E sha256 -lf /etc/ssh/ssh_host_ed25519_key.pub` shows its SHA256 fingerprint. The coordinator checks that the key and fingerprint match and pins the key for subsequent connections.
+3. Obtain the remote emulator's exact launch name and storage identity. One way is to run the release CLI's `discover` on the remote Mac under the AVD owner's account and read the matching item's `spec.avd_name` and `spec.avd_identity`. The peer must be able to resolve that descriptor in the remote SSH environment. The local app bundles the peer and transfers it when needed.
+4. On the Mac running the coordinator, fill in a registration file such as `remote.json`:
+
+```json
+{
+  "ssh_target": "labuser@lab-mac.local",
+  "host_key": "ssh-ed25519 <remote-host-public-key-base64>",
+  "host_identity": "SHA256:<verified-host-fingerprint>",
+  "avd_name": "Pixel_API35",
+  "avd_identity": "<exact-storage-identity-from-the-remote-Mac>",
+  "capabilities": {"api": "35"}
+}
+```
+
+```sh
+~/.local/bin/device-library \
+  --credential-file "$HOME/.device-library-runtime/operator.credential" \
+  devices register --kind remote-emulator --alias Lab-Pixel --spec-file remote.json
+```
+
+Registration probes the remote process and AVD identity before saving. The response contains the generated device ID. Agents borrow with their own borrower credential and the usual attribution arguments, specifying `--kind remote-emulator --device DEVICE_ID`. They use the granted selector and its `command_env` for the lifetime of the lease. Return closes the dedicated ADB connection and leaves the remote emulator running.
