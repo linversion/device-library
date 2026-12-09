@@ -2,7 +2,7 @@ import Foundation
 
 /// Loosely typed JSON value, used for the heterogeneous `spec` /
 /// `details` fields of the device-library JSON envelope.
-public enum JSONValue: Decodable, Equatable {
+public enum JSONValue: Codable, Equatable {
     case string(String)
     case number(Double)
     case bool(Bool)
@@ -27,6 +27,18 @@ public enum JSONValue: Decodable, Equatable {
         }
     }
 
+    public func encode(to encoder: Encoder) throws {
+        var value = encoder.singleValueContainer()
+        switch self {
+        case .string(let s): try value.encode(s)
+        case .number(let n): try value.encode(n)
+        case .bool(let b): try value.encode(b)
+        case .array(let a): try value.encode(a)
+        case .object(let o): try value.encode(o)
+        case .null: try value.encodeNil()
+        }
+    }
+
     /// Human-readable scalar form; nil for arrays/objects/null.
     public var stringValue: String? {
         switch self {
@@ -40,7 +52,7 @@ public enum JSONValue: Decodable, Equatable {
 }
 
 /// One registered device from `device-library devices list`.
-public struct Device: Decodable, Equatable, Identifiable {
+public struct Device: Codable, Equatable, Identifiable {
     public let id: String
     public let kind: String
     public let alias: String
@@ -52,7 +64,7 @@ public struct Device: Decodable, Equatable, Identifiable {
     public let observed: Double?
     public let attention: Attention?
 
-    public struct Observation: Decodable, Equatable {
+    public struct Observation: Codable, Equatable {
         public let online: Bool?
         public let serial: String?
         public let transport: String?
@@ -63,7 +75,7 @@ public struct Device: Decodable, Equatable, Identifiable {
     /// Non-nil while the coordinator reports a lease on this device that
     /// needs manual intervention (expired/fenced/revoked with occupancy
     /// retained). `reason`/`message` describe the latest anomaly.
-    public struct Attention: Decodable, Equatable {
+    public struct Attention: Codable, Equatable {
         public let state: String?
         public let reason: String?
         public let message: String?
@@ -93,7 +105,7 @@ public struct Device: Decodable, Equatable, Identifiable {
 /// the borrower purpose label recorded at borrow time, surfaced from the
 /// request body by the coordinator: "" when the loan carried no label,
 /// and absent entirely from older coordinators.
-public struct Claim: Decodable, Equatable {
+public struct Claim: Codable, Equatable {
     public let key: String
     public let device: String?
     public let state: String?
@@ -137,18 +149,18 @@ public struct DevicesPayload: Decodable, Equatable {
 }
 
 /// Result payload of `device-library doctor`.
-public struct Doctor: Decodable, Equatable {
+public struct Doctor: Codable, Equatable {
     public let state: String?
     public let inventoryComplete: Bool?
     public let observationReason: String?
     public let isolatedDevices: [String: String]?
     public let maintenance: Maintenance?
 
-    public struct Maintenance: Decodable, Equatable {
+    public struct Maintenance: Codable, Equatable {
         public let control: Loop?
         public let executor: Loop?
 
-        public struct Loop: Decodable, Equatable {
+        public struct Loop: Codable, Equatable {
             public let state: String?
             public let lastError: String?
 

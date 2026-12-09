@@ -1,21 +1,29 @@
 import AppKit
 import Combine
-import Darwin
 import DeviceLibraryCore
-import SwiftUI
 
 @main
 @MainActor
-final class DeviceLibraryMenuBarApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class DeviceLibraryMenuBarApp: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private lazy var model = DeviceViewModel(client: .live())
-    private var statusObservation: AnyCancellable?
+    private var observation: AnyCancellable?
     private var displayedSymbol: String?
-    private var panel: NSPanel?
+    private var process: Process?
+    private var connection: PanelConnection<PanelUpdate, PanelAction>?
+    private var closing = false
+    private var reopen = false
+    private var updateScheduled = false
 
     static func main() {
         let app = NSApplication.shared
-        let delegate = DeviceLibraryMenuBarApp()
+        let args = CommandLine.arguments
+        let delegate: NSApplicationDelegate
+        if args.count >= 4 && args[1] == "--panel" {
+            delegate = PanelApp(anchor: NSRectFromString(args[2]), screenFrame: NSRectFromString(args[3]))
+        } else {
+            delegate = DeviceLibraryMenuBarApp()
+        }
         app.setActivationPolicy(.accessory)
         app.delegate = delegate
         withExtendedLifetime(delegate) { app.run() }
@@ -35,65 +43,64 @@ final class DeviceLibraryMenuBarApp: NSObject, NSApplicationDelegate, NSWindowDe
         displayedSymbol = symbol
     }
 
+    private func scheduleUpdate() {
+        guard !updateScheduled else { return }
+        updateScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.updateScheduled = false
+            self.updateIcon(self.model.menuBarSymbol)
+            self.connection?.send(.display(self.model.panelState))
+        }
+    }
+
     @objc private func togglePanel() {
-        if let panel {
-            panel.close()
+        if let connection {
+            if closing { reopen.toggle(); return }
+            closing = true
+            connection.send(.close)
             return
         }
-        guard let button = statusItem.button, let anchor = button.window else { return }
-        if statusObservation == nil {
-            statusObservation = model.objectWillChange
-                .receive(on: RunLoop.main)
-                .sink { [weak self] _ in
-                    guard let self else { return }
-                    self.updateIcon(self.model.menuBarSymbol)
+        guard let button = statusItem.button, let window = button.window,
+              let executable = Bundle.main.executableURL else { return }
+        let rect = window.convertToScreen(button.convert(button.bounds, to: nil))
+        let child = Process()
+        let toPanel = Pipe(), toHost = Pipe()
+        child.executableURL = executable
+        child.arguments = ["--panel", NSStringFromRect(rect), NSStringFromRect(window.screen?.visibleFrame ?? rect)]
+        child.arguments?.append(contentsOf: CommandLine.arguments.dropFirst())
+        child.standardInput = toPanel
+        child.standardOutput = toHost
+        do { try child.run() } catch { NSLog("Unable to open device panel: %@", error.localizedDescription); return }
+        toPanel.fileHandleForReading.closeFile()
+        toHost.fileHandleForWriting.closeFile()
+        let link = PanelConnection<PanelUpdate, PanelAction>(input: toHost.fileHandleForReading, output: toPanel.fileHandleForWriting)
+        process = child
+        connection = link
+        link.receive({ [weak self] action in
+            guard let self else { return }
+            switch action {
+            case .refresh: Task { await self.model.refresh() }
+            case .release(let id):
+                if let device = self.model.visibleDevices.first(where: { $0.id == id }) {
+                    Task { await self.model.reconcile(device) }
                 }
+            case .quit: NSApp.terminate(nil)
+            }
+        }, ended: { [weak self] in
+            guard let self else { return }
+            self.process = nil
+            self.connection = nil
+            self.closing = false
+            if self.reopen {
+                self.reopen = false
+                self.togglePanel()
+            }
+        })
+        if observation == nil {
+            observation = model.objectWillChange.sink { [weak self] in self?.scheduleUpdate() }
+            model.start()
         }
-        // Create the hosting tree only for the lifetime of an open panel.
-        let hosting = NSHostingView(rootView: MenuContentView(model: model))
-        let size = hosting.fittingSize
-        let panel = DevicePanel(contentRect: NSRect(origin: .zero, size: size),
-                                styleMask: [.borderless], backing: .buffered, defer: false)
-        self.panel = panel
-        panel.isReleasedWhenClosed = false
-        panel.title = L10n.text("Device Library")
-        panel.delegate = self
-        panel.level = .popUpMenu
-        panel.backgroundColor = .clear
-        panel.isOpaque = false
-        panel.hasShadow = true
-        hosting.wantsLayer = true
-        hosting.layer?.cornerRadius = 12
-        hosting.layer?.masksToBounds = true
-        panel.contentView = hosting
-
-        let rect = anchor.convertToScreen(button.convert(button.bounds, to: nil))
-        let screen = anchor.screen?.visibleFrame ?? rect
-        let x = min(max(screen.minX, rect.midX - size.width / 2), screen.maxX - size.width)
-        panel.setFrameTopLeftPoint(NSPoint(x: x, y: rect.minY - 2))
-        NSApp.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
+        link.send(.display(model.panelState))
     }
-
-    func windowDidResignKey(_ notification: Notification) {
-        panel?.close()
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        guard let closing = notification.object as? NSPanel, closing === panel else { return }
-        closing.delegate = nil
-        closing.contentView = nil
-        panel = nil
-
-        // AppKit drains the close event's autorelease pool before the next turn.
-        DispatchQueue.main.async { [weak self] in
-            guard self?.panel == nil else { return }
-            malloc_zone_pressure_relief(nil, 0)
-        }
-    }
-}
-
-private final class DevicePanel: NSPanel {
-    override var canBecomeKey: Bool { true }
-    override func cancelOperation(_ sender: Any?) { close() }
 }

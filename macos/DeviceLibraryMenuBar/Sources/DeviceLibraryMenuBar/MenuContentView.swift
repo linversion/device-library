@@ -5,6 +5,8 @@ import DeviceLibraryCore
 struct MenuContentView: View {
     @ObservedObject var model: DeviceViewModel
 
+    let perform: (PanelAction) -> Void
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
@@ -23,7 +25,6 @@ struct MenuContentView: View {
                 MenuWindowHeight(contentHeight: geometry.size.height)
             }
         }
-        .task { model.start() }
     }
 
     // MARK: - Header
@@ -44,7 +45,7 @@ struct MenuContentView: View {
                 ProgressView().controlSize(.small)
             } else {
                 Button {
-                    Task { await model.refresh() }
+                    perform(.refresh)
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
@@ -90,7 +91,7 @@ struct MenuContentView: View {
                             actionMessage: model.actionMessages[device.id],
                             isReconciling: model.reconcilingIDs.contains(device.id),
                             canReconcile: model.operatorCredentialAvailable,
-                            onReconcile: { Task { await model.reconcile(device) } }
+                            onReconcile: { perform(.release(device.id)) }
                         )
                         if device.id != ordered.last?.id {
                             Divider().padding(.horizontal, 16)
@@ -126,7 +127,7 @@ struct MenuContentView: View {
                 .foregroundStyle(.tertiary)
             Spacer()
             Button(L10n.text("Quit")) {
-                NSApplication.shared.terminate(nil)
+                perform(.quit)
             }
             .buttonStyle(.borderless)
             .font(.caption)

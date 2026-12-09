@@ -2,7 +2,7 @@ import Foundation
 import DeviceLibraryCore
 
 /// One-shot user-visible outcome of a reconcile attempt.
-struct ActionMessage: Equatable {
+struct ActionMessage: Equatable, Codable {
     let succeeded: Bool
     let text: String
 }
@@ -19,8 +19,8 @@ final class DeviceViewModel: ObservableObject {
     @Published var actionMessages: [String: ActionMessage] = [:]
 
     let client: DeviceLibraryClient
-    let operatorCredentialAvailable: Bool
-    let cliAvailable: Bool
+    private(set) var operatorCredentialAvailable: Bool
+    private(set) var cliAvailable: Bool
 
     /// 适度自动刷新：默认 30 秒一次，另有手动刷新按钮。
     static let refreshInterval: TimeInterval = 30
@@ -31,6 +31,26 @@ final class DeviceViewModel: ObservableObject {
         self.cliAvailable = FileManager.default.isExecutableFile(atPath: client.cliPath)
         self.operatorCredentialAvailable =
             FileManager.default.fileExists(atPath: client.operatorCredentialPath)
+    }
+
+    var panelState: PanelState {
+        PanelState(devices: devices, claims: claims, doctor: doctor, lastError: lastError,
+                   lastRefresh: lastRefresh, isRefreshing: isRefreshing, reconcilingIDs: reconcilingIDs,
+                   actionMessages: actionMessages, operatorCredentialAvailable: operatorCredentialAvailable,
+                   cliAvailable: cliAvailable)
+    }
+
+    func display(_ state: PanelState) {
+        operatorCredentialAvailable = state.operatorCredentialAvailable
+        cliAvailable = state.cliAvailable
+        devices = state.devices
+        claims = state.claims
+        doctor = state.doctor
+        lastError = state.lastError
+        lastRefresh = state.lastRefresh
+        isRefreshing = state.isRefreshing
+        reconcilingIDs = state.reconcilingIDs
+        actionMessages = state.actionMessages
     }
 
     func start() {
