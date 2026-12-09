@@ -129,6 +129,7 @@ pub fn dispatch(lib: &mut Ledger, cmd: &str, a: &Value, token: &str) -> Result<V
                 &json!({"id":lid,"reason":"request_cancelled"}),
                 token,
                 None,
+                None,
             );
         }
     }

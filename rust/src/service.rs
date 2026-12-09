@@ -18,10 +18,11 @@ use std::{
 
 pub struct Service {
     pub lib: Ledger,
-    pub fixture: PathBuf,
+    pub fixture: Option<PathBuf>,
+    pub host: Option<crate::host::Host>,
     pub observation: Value,
     admin: String,
-    stopping: bool,
+    pub stopping: bool,
 }
 pub fn field<'a>(a: &'a Value, key: &str) -> Result<&'a str> {
     a[key].as_str().ok_or_else(|| fault("invalid_arguments", 2))
@@ -44,6 +45,12 @@ fn read_request(s: &mut UnixStream) -> Result<Value> {
     Ok(req)
 }
 impl Service {
+    pub fn snapshot(&self) -> Result<Value> {
+        match &self.fixture {
+            Some(p) => Ok(serde_json::from_slice(&fs::read(p)?)?),
+            None => Ok(self.host.as_ref().unwrap().inventory.clone()),
+        }
+    }
     fn dispatch(&mut self, req: Value) -> Result<Value> {
         if self.stopping {
             return Err(fault("coordinator_stopping", 6));
@@ -74,17 +81,20 @@ impl Service {
         }
         let result = match cmd {
             "doctor" => {
-                json!({"state":"running","library_id":self.lib.id,"epoch":self.lib.epoch,"policy":"cooperative-v1","adapter":"FakeAdapter","data_dir":self.lib.dir,"emulator_capacity":self.lib.capacity,"inventory_complete":self.observation["complete"],"emulator_capacity_trusted":self.observation["capacity_trusted"],"observation_reason":self.observation["reason"],"claims":self.lib.db.query_row("SELECT count(*) FROM claims",[],|r|r.get::<_,i64>(0))?})
+                json!({"state":"running","library_id":self.lib.id,"epoch":self.lib.epoch,"policy":"cooperative-v1","adapter":if self.host.is_some(){"AndroidAdapter"}else{"FakeAdapter"},"data_dir":self.lib.dir,"emulator_capacity":self.lib.capacity,"inventory_complete":self.observation["complete"],"emulator_capacity_trusted":self.observation["capacity_trusted"],"isolated_devices":self.observation.get("device_errors").cloned().unwrap_or_else(||json!({})),"observation_reason":self.observation["reason"],"claims":self.lib.db.query_row("SELECT count(*) FROM claims",[],|r|r.get::<_,i64>(0))?})
             }
             "lease" | "renew" | "return" | "recover" | "acknowledge" => {
-                let f: Value = serde_json::from_slice(&fs::read(&self.fixture)?)?;
-                crate::leases::dispatch(&mut self.lib, cmd, a, token, Some(&f))?
+                let f = self.snapshot()?;
+                crate::leases::dispatch(&mut self.lib, cmd, a, token, Some(&f), self.host.as_mut())?
             }
             "retention" => self.lib.retention()?,
+            "reconcile" if self.host.is_some() => crate::host::reconcile(self, a)?,
             "reconcile" if a["device"].is_null() => {
-                crate::fixture::tick(&mut self.lib, &self.fixture)?
+                crate::fixture::tick(&mut self.lib, self.fixture.as_deref().unwrap())?
             }
-            "reconcile" => crate::fixture::reconcile(&mut self.lib, &self.fixture, a)?,
+            "reconcile" => {
+                crate::fixture::reconcile(&mut self.lib, self.fixture.as_deref().unwrap(), a)?
+            }
             "operation_end" => crate::leases::end_operation(&mut self.lib, a)?,
             "backup" => {
                 let dest = Path::new(field(a, "path")?);
@@ -131,11 +141,10 @@ pub fn serve(runtime: &Path, test: bool, args: &ServeArgs) -> Result<()> {
     if test != args.fake_fixture.is_some() {
         return Err(fault("test_runtime_requires_fake_fixture", 6));
     }
-    let fixture = args
-        .fake_fixture
-        .as_deref()
-        .ok_or_else(|| fault("native_device_adapter_unavailable", 6))?;
-    let _: Value = serde_json::from_slice(&fs::read(fixture)?)?;
+    let fixture = args.fake_fixture.as_ref().map(PathBuf::from);
+    if let Some(p) = &fixture {
+        let _: Value = serde_json::from_slice(&fs::read(p)?)?;
+    }
     let _lock = lock_runtime(runtime)?;
     let sock = runtime.join("coordinator.sock");
     if sock.as_os_str().as_encoded_bytes().len() >= 104 {
@@ -153,8 +162,7 @@ pub fn serve(runtime: &Path, test: bool, args: &ServeArgs) -> Result<()> {
         .unwrap_or(home()?.join(".local/share/device-library"));
     let record = if manifest.try_exists()? {
         let v: Value = serde_json::from_slice(&fs::read(&manifest)?)?;
-        if !test
-            || v["test"] != true
+        if v["test"] != test
             || v["data_dir"].as_str()
                 != fs::canonicalize(&data)
                     .ok()
@@ -211,9 +219,20 @@ pub fn serve(runtime: &Path, test: bool, args: &ServeArgs) -> Result<()> {
         observation: Value::Null,
         lib,
         admin,
-        fixture: fixture.into(),
+        fixture,
+        host: if test {
+            None
+        } else {
+            Some(crate::host::Host::new())
+        },
         stopping: false,
     }));
+    let control = if test {
+        None
+    } else {
+        let s = service.clone();
+        Some(std::thread::spawn(move || crate::host::control(s)))
+    };
     let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
     loop {
         {
@@ -224,16 +243,20 @@ pub fn serve(runtime: &Path, test: bool, args: &ServeArgs) -> Result<()> {
                 break;
             }
             if std::time::Instant::now() >= next {
-                let Service {
-                    lib,
-                    fixture,
-                    observation,
-                    ..
-                } = &mut *state;
-                *observation = crate::fixture::tick(lib, fixture).unwrap_or_else(
+                if !test {
+                    next = std::time::Instant::now() + Duration::from_secs(1);
+                } else {
+                    let Service {
+                        lib,
+                        fixture,
+                        observation,
+                        ..
+                    } = &mut *state;
+                    *observation = crate::fixture::tick(lib, fixture.as_deref().unwrap()).unwrap_or_else(
                     |e| json!({"complete":false,"capacity_trusted":false,"reason":e.0["reason"]}),
                 );
-                next = std::time::Instant::now() + Duration::from_millis(150);
+                    next = std::time::Instant::now() + Duration::from_millis(150);
+                }
             }
         }
         let (mut s, _) = match listener.accept() {
@@ -280,6 +303,9 @@ pub fn serve(runtime: &Path, test: bool, args: &ServeArgs) -> Result<()> {
     }
     for worker in workers {
         let _ = worker.join();
+    }
+    if let Some(t) = control {
+        let _ = t.join();
     }
     fs::remove_file(sock)?;
     Ok(())

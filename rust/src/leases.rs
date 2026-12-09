@@ -100,6 +100,22 @@ pub fn view(db: &Connection, epoch: &str, id: &str) -> Result<Value> {
         state = json!("recovering");
         reason = json!("recovery_handoff_pending");
     }
+    let remote: Option<String> = db
+        .query_row(
+            "SELECT value FROM meta WHERE key='remote_selector:'||?",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let selector: Option<Value> = remote.map(|v| serde_json::from_str(&v)).transpose()?;
+    if state == "active"
+        && selector
+            .as_ref()
+            .is_some_and(|v| !crate::remote::selector_live(v).unwrap_or(false))
+    {
+        state = json!("fenced");
+        reason = json!("remote_connection_unproven");
+    }
     l["recorded_state"] = raw;
     l["reason"] = reason;
     l["state"] = state.clone();
@@ -116,6 +132,11 @@ pub fn view(db: &Connection, epoch: &str, id: &str) -> Result<Value> {
     } else {
         json!({})
     };
+    if state == "active" {
+        if let Some(selector) = selector {
+            l["selector"] = selector;
+        }
+    }
     l["remaining_seconds"] = json!(remain);
     l["deadline_utc"] = if remain > 0. {
         json!(db.query_row(
@@ -138,7 +159,14 @@ pub fn view(db: &Connection, epoch: &str, id: &str) -> Result<Value> {
             |r| r.get(0),
         )
         .optional()?;
-    l["automatic_return"] = json!(if owner.is_some() {
+    let remote_kind: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM devices WHERE id=? AND kind='remote-emulator')",
+        [l["device"].as_str()],
+        |r| r.get(0),
+    )?;
+    l["automatic_return"] = json!(if remote_kind && owner.is_some() {
+        "close_connection_only; emulator_keeps_running"
+    } else if owner.is_some() {
         "stop_emulator; physical_requires_attestation"
     } else {
         "unavailable_without_owner"
@@ -170,6 +198,7 @@ pub fn view(db: &Connection, epoch: &str, id: &str) -> Result<Value> {
 pub fn close(db: &Connection, epoch: &str, l: &Value, reason: &str) -> Result<()> {
     let id = field(l, "id")?;
     let device = field(l, "device")?;
+    db.execute("UPDATE meta SET value=json_set(value,'$.closed',json('true')) WHERE key='remote_connection:'||(SELECT json_extract(value,'$.connection_id') FROM meta WHERE key='remote_selector:'||?)",[id])?;
     db.execute(
         "UPDATE leases SET state='closed',closed_at=?,reason=? WHERE id=?",
         params![wall(), reason, id],
@@ -191,6 +220,7 @@ pub fn dispatch(
     a: &Value,
     token: &str,
     fixture: Option<&Value>,
+    mut host: Option<&mut crate::host::Host>,
 ) -> Result<Value> {
     let tx = lib.db.transaction()?;
     let id = field(a, "id")?;
@@ -234,6 +264,9 @@ pub fn dispatch(
             view(&tx, epoch, lid)?
         }
         "recover" => {
+            if l["automatic_return"] == "close_connection_only; emulator_keeps_running" {
+                return Err(fault("remote_emulator_recovery_unsupported", 5));
+            }
             if !matches!(l["state"].as_str(), Some("active" | "recovering")) {
                 return Err(fault("lease_expired_or_fenced", 4));
             }
@@ -398,8 +431,18 @@ pub fn dispatch(
                     let f = fixture.ok_or_else(|| fault("inventory_unknown", 5))?;
                     let obs = &f["devices"][field(&d, "id")?];
                     let opid = field(&op, "id")?;
-                    let healthy = f["complete"] != false
-                        && f["capacity_trusted"] != false
+                    let hardware_result = if host.is_some()
+                        && obs["online"] == true
+                        && obs["identity"] == d["observation"]["identity"]
+                        && obs["transport"] == d["observation"]["transport"]
+                    {
+                        Some(crate::android::recover(&d, obs, field(&op, "kind")?))
+                    } else {
+                        None
+                    };
+                    let healthy = hardware_result.as_ref().is_none_or(|r| r.is_ok())
+                        && f["complete"] != false
+                        && (d["kind"] != "emulator" || f["capacity_trusted"] != false)
                         && f["fail_recover"] != true
                         && obs["online"] == true
                         && obs["identity"] == d["observation"]["identity"]
@@ -413,7 +456,7 @@ pub fn dispatch(
                         return Ok(json!({"state":"quarantined","resume_permitted":false}));
                     }
                     let result =
-                        json!({"interrupted":op["kind"]=="close-system-anr","baseline":"retained"});
+                        hardware_result.transpose()?.unwrap_or_else(||json!({"interrupted":op["kind"]=="close-system-anr","baseline":"retained"}));
                     let resp = json!({"state":"completed","resume_permitted":true,"operation_id":opid,"selector":obs,"result":result});
                     tx.execute(
                         "UPDATE operations SET state='completed',result=? WHERE id=?",
@@ -447,12 +490,32 @@ pub fn dispatch(
                 }
                 let f = fixture.ok_or_else(|| fault("inventory_unknown", 5))?;
                 let obs = &f["devices"][field(&d, "id")?];
+                if let Some(h) = host.as_mut() {
+                    if d["kind"] == "remote-emulator" {
+                        if !h.close_remote(&tx, lid) {
+                            return Err(fault("remote_connection_unproven", 5));
+                        }
+                        tx.execute(
+                            "UPDATE operations SET state='completed',result=? WHERE id=?",
+                            params![
+                                json!({"connection_closed":true,"emulator_stopped":false})
+                                    .to_string(),
+                                field(&op, "id")?
+                            ],
+                        )?;
+                        tx.execute("UPDATE handoffs SET state='completed',ack='stopped',source='borrower cooperative attestation' WHERE id=?",[id])?;
+                        close(&tx, epoch, &l, "remote_connection_closed")?;
+                        let result = view(&tx, epoch, lid)?;
+                        tx.commit()?;
+                        return Ok(result);
+                    } else if obs["online"] == true {
+                        crate::android::ready(obs)?;
+                    }
+                }
                 let online = obs["online"] == true;
                 if f["complete"] == false
-                    || f["capacity_trusted"] == false
-                    || f["device_errors"]
-                        .as_object()
-                        .is_some_and(|o| !o.is_empty())
+                    || (d["kind"] == "emulator" && f["capacity_trusted"] == false)
+                    || !f["device_errors"][field(&d, "id")?].is_null()
                     || (online
                         && (f["unhealthy"] == true
                             || obs["identity"] != d["observation"]["identity"]))

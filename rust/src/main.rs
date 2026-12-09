@@ -1,9 +1,14 @@
+mod android;
 mod args;
+mod avd_storage;
+mod commands;
 mod fixture;
+mod host;
 mod inventory;
 mod leases;
 mod ledger;
 mod owner;
+mod remote;
 mod requests;
 mod restore;
 mod runtime;
@@ -282,6 +287,12 @@ fn execute(cli: Cli) -> Result<(Value, i32)> {
     Ok((response, code))
 }
 fn main() {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|s| s == "__channel_guard")
+    {
+        std::process::exit(remote::guard());
+    }
     let (out, code) = execute(Cli::parse()).unwrap_or_else(|f| {
         let code = f.0["exit_code"].as_i64().unwrap_or(2) as i32;
         (f.0, code)

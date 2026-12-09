@@ -15,6 +15,9 @@ fn validate(kind: &str, alias: &str, spec: &mut Value) -> Result<()> {
     if !spec.is_object() {
         return Err(fault("spec_must_be_object", 2));
     }
+    if kind == "remote-emulator" && !alias.trim().is_empty() {
+        return crate::remote::validate(spec);
+    }
     if !matches!(kind, "physical" | "emulator") || alias.trim().is_empty() {
         return Err(fault("invalid_registration", 2));
     }
@@ -86,6 +89,11 @@ fn overlap(a: &Value, b: &Value) -> bool {
     })
 }
 pub fn dispatch(service: &mut Service, cmd: &str, a: &Value) -> Result<Value> {
+    let snapshot = if cmd == "delete" {
+        Some(service.snapshot()?)
+    } else {
+        None
+    };
     let lib = &mut service.lib;
     let tx = lib.db.transaction()?;
     let result = match cmd {
@@ -104,6 +112,20 @@ pub fn dispatch(service: &mut Service, cmd: &str, a: &Value) -> Result<Value> {
             let (kind, alias) = (field(a, "kind")?, field(a, "alias")?);
             let mut spec = a["spec"].clone();
             validate(kind, alias, &mut spec)?;
+            if service.host.is_some() && kind == "emulator" {
+                crate::android::verify_avd(&spec)?;
+            }
+            let id = random_id(16)?;
+            if kind == "remote-emulator" {
+                if service.host.is_none() {
+                    return Err(fault("remote_channel_unavailable", 5));
+                }
+                crate::remote::probe(
+                    &json!({"id":id,"spec":spec}),
+                    &lib.dir,
+                    &service.host.as_ref().unwrap().peers,
+                )?;
+            }
             for d in rows(
                 &tx,
                 "SELECT spec FROM devices WHERE state!='retired' AND kind=?",
@@ -114,14 +136,18 @@ pub fn dispatch(service: &mut Service, cmd: &str, a: &Value) -> Result<Value> {
                 } else {
                     "avd_path"
                 };
-                if d["spec"][key] == spec[key] {
+                if (kind == "remote-emulator"
+                    && d["spec"]["host_identity"] == spec["host_identity"]
+                    && d["spec"]["avd_identity"] == spec["avd_identity"])
+                    || (kind != "remote-emulator" && d["spec"][key] == spec[key])
+                {
                     return Err(fault("identity_already_registered", 2));
                 }
                 if kind == "physical" && overlap(&d["spec"]["serials"], &spec["serials"]) {
                     return Err(fault("transport_alias_already_registered", 2));
                 }
             }
-            let id = random_id(16)?;
+
             tx.execute(
                 "INSERT INTO devices(id,kind,alias,spec) VALUES(?,?,?,?)",
                 params![id, kind, alias, spec.to_string()],
@@ -179,7 +205,7 @@ pub fn dispatch(service: &mut Service, cmd: &str, a: &Value) -> Result<Value> {
                 ("SELECT EXISTS(SELECT 1 FROM operations WHERE (device=?1 OR lease IN (SELECT id FROM leases WHERE device=?1)) AND coalesce(state,'') NOT IN ('completed','cancelled','operator_verified_ended'))","deletion_refused_unresolved_operation"),
                 ("SELECT EXISTS(SELECT 1 FROM handoffs WHERE state IS NOT 'completed' AND (lease IN (SELECT id FROM leases WHERE device=?1) OR operation IN (SELECT id FROM operations WHERE device=?1)))","deletion_refused_pending_handoff")
             ]{if tx.query_row(query,[id],|r|r.get::<_,bool>(0))?{return Err(fault(msg,5))}}
-            let fixture: Value = serde_json::from_slice(&fs::read(&service.fixture)?)?;
+            let fixture = snapshot.unwrap();
             let mut serials = d["spec"]["serials"].as_array().cloned().unwrap_or_default();
             for other in rows(
                 &tx,
