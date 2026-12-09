@@ -40,9 +40,17 @@ static NSString *cliPath(void) {
 
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     NSArray *args = NSProcessInfo.processInfo.arguments;
-    if (args.count < 2) { [NSApp terminate:nil]; return; }
-    _helper = [NSURL fileURLWithPath:args[1]];
-    _launchArguments = [args subarrayWithRange:NSMakeRange(2, args.count - 2)];
+    BOOL bundled = [NSBundle.mainBundle.bundleURL.pathExtension isEqual:@"app"] &&
+                   [NSBundle.mainBundle.executableURL.lastPathComponent isEqual:@"DeviceLibraryStatusItem"];
+    if (bundled) {
+        _helper = [NSBundle.mainBundle URLForAuxiliaryExecutable:@"DeviceLibraryMenuBar"];
+        _launchArguments = [args subarrayWithRange:NSMakeRange(1, args.count - 1)];
+    } else {
+        if (args.count < 2) { [NSApp terminate:nil]; return; }
+        _helper = [NSURL fileURLWithPath:args[1]];
+        _launchArguments = [args subarrayWithRange:NSMakeRange(2, args.count - 2)];
+    }
+    if (!_helper) { [NSApp terminate:nil]; return; }
     _cli = cliPath();
     _busy = [NSMutableSet set];
     _messages = [NSMutableDictionary dictionary];
