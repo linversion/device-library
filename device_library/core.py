@@ -17,6 +17,7 @@ from pathlib import Path
 
 from .adapter import CredentialPolicyConflict, ObservationError, VerificationError
 from . import process
+from .client import Fault, secure_write
 
 SCHEMA = 1
 POLICY = "cooperative-v1"
@@ -41,28 +42,12 @@ def _validated_capacity(value):
     return value
 
 
-class Fault(Exception):
-    def __init__(self, reason, code=2, *, details=None):
-        self.reason, self.code = reason, code
-        self.details = details
-        super().__init__(reason)
-
-
 def ident():
     return uuid.uuid4().hex
 
 
 def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
-
-
-def secure_write(path, value):
-    path = Path(path)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w") as out:
-        out.write(value)
-        out.flush()
-        os.fsync(out.fileno())
 
 
 class Library:

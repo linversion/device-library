@@ -1,6 +1,7 @@
 """Local kernel process identities; unreadable is distinct from confirmed exit."""
 import ctypes
 import errno
+from functools import cache
 import os
 from pathlib import Path
 import sys
@@ -8,6 +9,31 @@ import sys
 
 class ProcessUnknown(Exception):
     pass
+
+
+class _BSDInfo(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint32) for name in
+                ("flags", "status", "xstatus", "pid", "ppid", "uid", "gid",
+                 "ruid", "rgid", "svuid", "svgid", "reserved")]
+    _fields_ += [("comm", ctypes.c_char * 16), ("name", ctypes.c_char * 32)]
+    _fields_ += [(name, ctypes.c_uint32) for name in
+                 ("nfiles", "pgid", "jobc", "tdev", "tpgid", "nice")]
+    _fields_ += [("start_sec", ctypes.c_uint64), ("start_usec", ctypes.c_uint64)]
+
+
+@cache
+def _proc_pidinfo():
+    function = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_pidinfo
+    function.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+    function.restype = ctypes.c_int
+    return function
+
+
+def _bsd_info(pid):
+    # Only the ABI binding is shared. Every owner check reads fresh kernel data.
+    info = _BSDInfo()
+    size = _proc_pidinfo()(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info))
+    return info, size
 
 
 def parent_process(pid):
@@ -28,22 +54,8 @@ def parent_process(pid):
             _, name = stat_info(parent_pid)
             return parent_pid, name
         if sys.platform == "darwin":
-            class BSDInfo(ctypes.Structure):
-                _fields_ = [(name, ctypes.c_uint32) for name in
-                            ("flags", "status", "xstatus", "pid", "ppid", "uid", "gid",
-                             "ruid", "rgid", "svuid", "svgid", "reserved")]
-                _fields_ += [("comm", ctypes.c_char * 16), ("name", ctypes.c_char * 32)]
-                _fields_ += [(name, ctypes.c_uint32) for name in
-                             ("nfiles", "pgid", "jobc", "tdev", "tpgid", "nice")]
-                _fields_ += [("start_sec", ctypes.c_uint64), ("start_usec", ctypes.c_uint64)]
-
             def info(process_pid):
-                lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
-                lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
-                                            ctypes.c_void_p, ctypes.c_int]
-                lib.proc_pidinfo.restype = ctypes.c_int
-                process = BSDInfo()
-                size = lib.proc_pidinfo(process_pid, 3, 0, ctypes.byref(process), ctypes.sizeof(process))
+                process, size = _bsd_info(process_pid)
                 if size != ctypes.sizeof(process) or process.pid != process_pid or process.status == 5:
                     raise ProcessUnknown("kernel process information unavailable")
                 return process
@@ -77,20 +89,7 @@ def identity(pid):
             boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
             return f"linux:{boot}:{fields[19]}"
         if sys.platform == "darwin":
-            class BSDInfo(ctypes.Structure):
-                _fields_ = [(name, ctypes.c_uint32) for name in
-                            ('flags', 'status', 'xstatus', 'pid', 'ppid', 'uid', 'gid',
-                             'ruid', 'rgid', 'svuid', 'svgid', 'reserved')]
-                _fields_ += [('comm', ctypes.c_char * 16), ('name', ctypes.c_char * 32)]
-                _fields_ += [(name, ctypes.c_uint32) for name in
-                             ('nfiles', 'pgid', 'jobc', 'tdev', 'tpgid', 'nice')]
-                _fields_ += [('start_sec', ctypes.c_uint64), ('start_usec', ctypes.c_uint64)]
-            lib = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True)
-            lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
-                                        ctypes.c_void_p, ctypes.c_int]
-            lib.proc_pidinfo.restype = ctypes.c_int
-            info = BSDInfo()
-            size = lib.proc_pidinfo(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info))
+            info, size = _bsd_info(pid)
             if size != ctypes.sizeof(info):
                 if size == 0 and ctypes.get_errno() == errno.ESRCH:
                     return None

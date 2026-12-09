@@ -2,7 +2,7 @@
 
 macOS 菜单栏常驻小应用，用来查看本机 device-library 协调器管理的设备状态，并对异常设备执行一键解除异常（reconcile）。
 
-纯原生 Swift + SwiftUI（`MenuBarExtra`），不引入任何第三方依赖，也不维护任何自己的状态——所有数据都来自本机 `device-library` CLI 的 JSON 输出。
+纯原生 AppKit 状态栏图标和按需创建的 SwiftUI 面板，不引入任何第三方依赖，也不维护任何自己的状态——所有数据都来自本机 `device-library` CLI 的 JSON 输出。
 
 ## 功能
 
@@ -59,4 +59,4 @@ swift run DeviceLibraryCoreChecks   # 20 项检查，全部通过退出码 0
 - 仅管理当前主机的设备库实例；不访问任何远端。
 - 只暴露读取与 reconcile；注册、退役、删除等仍走 CLI。
 - reconcile 是否成功由协调器决定（例如存在进行中的操作时会被拒绝），应用如实显示拒绝原因。
-- `MenuBarExtra` 需要 macOS 13+。
+- 支持 macOS 13 及以上版本。

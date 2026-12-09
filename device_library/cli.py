@@ -4,14 +4,11 @@ import json
 import math
 import os
 import re
-import secrets
 import sqlite3
 import sys
 import time
 from pathlib import Path
-from . import process
-from .core import Fault, secure_write
-from .server import Server, call, production_runtime, read_credential, restore
+from .client import Fault, call, production_runtime, read_credential, secure_write
 
 
 _PARENT_WRAPPERS = {
@@ -35,6 +32,8 @@ def _is_parent_wrapper(name):
 
 
 def _automatic_owner_pid():
+    from . import process
+
     current_pid = os.getpid()
     seen = {current_pid}
     for _ in range(128):
@@ -199,6 +198,7 @@ def main(argv=None):
     a = parser().parse_args(argv)
     try:
         if a.command == "serve":
+            from .server import Server
             server = Server(a.data_dir, initialize=a.init, test_runtime=a.test_runtime, fixture=a.fake_fixture,
                             capacity=a.emulator_capacity)
             import signal
@@ -213,6 +213,7 @@ def main(argv=None):
             if not manifest.exists() or not json.loads(manifest.read_text()).get("test"):
                 raise Fault("test_endpoint_requires_fake_manifest", 6)
         if a.command == "restore":
+            from .server import restore
             # Restore is offline and authorized by possession of operator credential.
             expected = (Path(a.test_runtime) if a.test_runtime else production_runtime())/"operator.credential"
             import hmac
@@ -244,6 +245,7 @@ def main(argv=None):
                     raise Fault("borrow_requires_credential_file")
                 # Create before contacting server: disconnect cannot lose the lease token.
                 if not token:
+                    import secrets
                     secure_write(a.credential_file, secrets.token_urlsafe(32))
                     token = read_credential(a.credential_file)
                 requires = {}
