@@ -32,6 +32,7 @@ for name in DeviceLibraryMenuBar DeviceLibraryStatusItem; do
 done
 ditto "$path/DeviceLibraryMenuBar_DeviceLibraryMenuBar.bundle" "$app/Resources/DeviceLibraryMenuBar_DeviceLibraryMenuBar.bundle"
 cp Info.plist "$app/"
+cp Assets/AppIcon.icns "$app/Resources/"
 cp "$root/macos/packaging/"* "$bin/"
 for name in device-library device-library-peer-universal DeviceLibraryMenuBar; do
     codesign --force --sign - "$bin/$name"
