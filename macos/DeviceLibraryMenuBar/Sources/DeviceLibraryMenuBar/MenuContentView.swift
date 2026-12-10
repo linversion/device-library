@@ -116,7 +116,7 @@ struct MenuContentView: View {
         VStack(alignment: .leading, spacing: 6) {
             Text(L10n.text("device-library CLI not found"))
                 .font(.headline)
-            Text(L10n.text("Install device-library with pip, or set DEVICE_LIBRARY_CLI to its executable path, then restart the app."))
+            Text(L10n.text("Install Device Library from the macOS DMG, or set DEVICE_LIBRARY_CLI to the Rust executable and restart the app."))
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

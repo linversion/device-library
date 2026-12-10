@@ -5,29 +5,27 @@ Building, testing and understanding the internals of the device library.
 ## Install and test without devices
 
 ```sh
-python3 -m pip install .
-# Installation is optional for source execution:
-python3 -m device_library --help
-python3 -m unittest discover -s tests -v
+cargo build --manifest-path rust/Cargo.toml --release --locked
+cargo test --manifest-path rust/Cargo.toml --locked
+python3 rust/tests/socket_contract.py -v
 ```
 
-Tests use temporary directories, FakeAdapter or injected command runners, and owned fake coordinator subprocesses that they clean up.
-They never run adb/android or enumerate real devices.
-The socket suite includes a complete independent CLI demonstration: register, borrow, renew, return, restart, consistent backup and offline restore.
+Run these commands from the repository root. The socket suite uses Python's standard library to launch the built Rust CLI and coordinator in a temporary directory. It exercises registration, borrowing, renewal, return, owner exit, restart, backup and offline restore with a fixture. The same binary provides both the CLI and the `serve` command.
 
 ## Fake runtime (test-runtime)
 
 For an interactive fake-only demo, keep the runtime path short enough for Unix sockets (under 104 bytes including socket filename):
 
 ```sh
-mkdir -m 700 .demo
-printf '{}\n' > .demo/fixture.json
-python3 -m device_library --test-runtime "$PWD/.demo/run" serve \
-  --init --data-dir "$PWD/.demo/data" --fake-fixture "$PWD/.demo/fixture.json"
-# In another terminal, same folder:
-python3 -m device_library --test-runtime "$PWD/.demo/run" doctor
-python3 -m device_library --test-runtime "$PWD/.demo/run" \
-  --credential-file "$PWD/.demo/run/operator.credential" shutdown
+export PATH="$PWD/rust/target/release:$PATH"
+demo=$(mktemp -d /tmp/dl-demo.XXXXXX)
+printf '{}\n' > "$demo/fixture.json"
+device-library --test-runtime "$demo/run" serve \
+  --init --data-dir "$demo/data" --fake-fixture "$demo/fixture.json"
+# In another terminal, set demo to the same temporary directory and use the same PATH:
+device-library --test-runtime "$demo/run" doctor
+device-library --test-runtime "$demo/run" \
+  --credential-file "$demo/run/operator.credential" shutdown
 ```
 
 `serve --test-runtime` requires `--fake-fixture`, and the inverse is also required.
@@ -95,7 +93,7 @@ reason `borrower_process_unknown`. Pre-upgrade records without an owner advertis
 ## Acceptance status
 
 Version 0.1 targets one host and one OS user.
-The state machine, Unix protocol and command construction are validated with sandbox fixtures and injected runners.
+The Rust unit and socket tests exercise the Unix protocol, lease lifecycle and selected adapter decisions with fixtures.
 The real adapter has also passed register/start/borrow/renew/return/stop acceptance on an API 35 emulator and wake/borrow/renew/return
 acceptance on a no-credential Android 15 Pixel 7.
 Other Android CLI/process formats, locked Pixel 7 behavior, localized system ANR evidence, host resources for three emulators and

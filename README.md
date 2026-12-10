@@ -7,7 +7,7 @@ English | [中文](README.zh-CN.md)
 
 **Multiple AI agents debugging Android on the same machine will grab the same device at the same time and stomp on each other's sessions.** device-library is a local coordinator that stops the fight: agents borrow a device, get an exclusive lease, work on it directly, and return it when done.
 
-The macOS CLI and coordinator are implemented in Rust. The Python package remains available for compatibility.
+The macOS CLI and coordinator are implemented in Rust. Install the CLI from the macOS app or build it from source.
 Borrowers operate devices **directly with sim-use (default) or adb**, using the explicit selector granted by an active lease. The coordinator provides lending, capacity accounting, return handshakes and narrowly scoped recovery.
 
 ## Install on macOS

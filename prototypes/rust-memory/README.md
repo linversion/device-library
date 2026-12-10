@@ -2,15 +2,7 @@
 
 Question: how much physical memory does the device-list path need on this Mac? This experiment is isolated from the installed CLI, live coordinator and Android devices.
 
-## Reproduce
-
-On macOS with Rust, the macOS SDK, and Python 3.10+:
-
-```sh
-cargo build --release --locked && python3 bench.py
-```
-
-The benchmark launches the checkout's full Python coordinator against the fake adapter and registers five devices. It backs up the disposable SQLite ledger and compares the full device-list response against two read-only servers using the same snapshot, SQL, protocol and response fields. The Python CLI and Rust CLI both connect to the Rust server, parse the reply, and emit JSON. The benchmark checks every timed reply for equality, and checks the Rust client against the full Python server as well.
+The original comparison used the Python runtime and a small read-only Rust prototype. Its harness and both original implementations are available in commit `c52f37f`. To measure the current Rust implementation, follow the [Rust verification instructions](../../rust/README.md#verification).
 
 ## Measured on Apple M1 Pro
 

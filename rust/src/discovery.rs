@@ -141,6 +141,15 @@ mod tests {
         assert_eq!(found["alias"], "Tablet");
         assert_eq!(found["spec"]["capabilities"]["api"], "35");
         crate::android::verify_avd(&found["spec"]).unwrap();
+        // Replacing the directory with an identical config must invalidate its registration.
+        let old_storage = root.join("previous.avd");
+        fs::rename(&storage, &old_storage).unwrap();
+        fs::create_dir(&storage).unwrap();
+        fs::copy(old_storage.join("config.ini"), storage.join("config.ini")).unwrap();
+        assert!(crate::android::verify_avd(&found["spec"]).is_err());
+        fs::remove_dir_all(&storage).unwrap();
+        fs::rename(&old_storage, &storage).unwrap();
+        crate::android::verify_avd(&found["spec"]).unwrap();
         fs::write(storage.join("config.ini"), "AvdId=Replaced\n").unwrap();
         assert!(crate::android::verify_avd(&found["spec"]).is_err());
         fs::write(&descriptor, "path=/absent-device-library-test-storage\n").unwrap();

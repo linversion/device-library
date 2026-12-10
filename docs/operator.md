@@ -58,16 +58,16 @@ The directory basename may differ from the launch name; registration, start and 
 }
 ```
 
-Resolve the absolute storage path and compute its identity without accessing a device, then register:
+Run the Rust discovery command and copy the matching AVD’s complete `spec` object from `result.devices` to `avd.json`. Check the launch name and storage path before registering it.
 
 ```sh
-python3 -c 'import json; from pathlib import Path; from device_library.adapter import avd_identity; p=Path("/absolute/avd-root/Pixel_API35.avd").resolve(strict=True); print(json.dumps({"avd_path":str(p),"avd_identity":avd_identity(p)}))'
+device-library discover
 device-library --credential-file ~/.device-library-runtime/operator.credential \
   devices register --kind emulator --alias Pixel_API35 --spec-file avd.json
 # Physical registration uses --kind physical and its corresponding spec.
 ```
 
-On macOS, `avd_identity()` returns `v2:VOLUME_UUID:INODE:CONFIG_SHA256`. The adapter reads the UUID for the filesystem containing the AVD directory with `getattrlist(ATTR_VOL_UUID)`; the filesystem device number is not part of this cross-restart identity. A v2 registration stores the resolved absolute AVD path and requires its launch descriptor to point to that same directory. Other platforms continue to use `DEVICE:INODE:CONFIG_SHA256`.
+On macOS, discovery records the identity as `v2:VOLUME_UUID:INODE:CONFIG_SHA256`. The adapter reads the volume UUID with `getattrlist(ATTR_VOL_UUID)`. A v2 registration stores the resolved absolute AVD path and requires its launch descriptor to point to that same directory.
 
 Existing three-part registrations remain unchanged and are compared strictly, including their filesystem device number. The coordinator does not migrate them automatically; a changed or unverifiable identity isolates that device and requires the existing operator process. Do not replace a legacy identity with a current v2 value unless the old registration is separately retired and the AVD has been verified safe to re-register.
 

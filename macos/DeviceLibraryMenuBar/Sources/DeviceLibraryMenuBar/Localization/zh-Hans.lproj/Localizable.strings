@@ -11,7 +11,7 @@
 "Coordinator refused: %@%@" = "协调器拒绝：%@%@";
 "Couldn’t load devices" = "无法读取设备列表";
 "Device Library" = "设备库";
-"Install device-library with pip, or set DEVICE_LIBRARY_CLI to its executable path, then restart the app." = "请先安装 device-library(pip install),或设置环境变量 DEVICE_LIBRARY_CLI 指向可执行文件后重启本应用。";
+"Install Device Library from the macOS DMG, or set DEVICE_LIBRARY_CLI to the Rust executable and restart the app." = "请通过 macOS DMG 安装设备库，或将 DEVICE_LIBRARY_CLI 指向 Rust 可执行文件后重新打开应用。";
 "Invalid CLI response: %@" = "无法解析 CLI 输出：%@";
 "Local device" = "本地真机";
 "Local emulator" = "本地模拟器";

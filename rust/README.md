@@ -26,12 +26,12 @@ For a restart use the same directories and fixture and omit `--init`. Client com
 From the repository root after the release build:
 
 ```sh
-python3 rust/tests/socket_contract.py --native-server -v
+cargo test --manifest-path rust/Cargo.toml --locked
 python3 rust/tests/socket_contract.py -v
 python3 rust/tests/footprint.py
 ```
 
-The first suite runs the Rust CLI and Rust coordinator with fixtures. The second uses the same CLI with the repository's Python coordinator and exercises offline restore in Rust. Both use disposable ledgers. The footprint comparison uses five registered fixture devices per coordinator, three independent daemon runs, and nine measured CLI invocations per implementation on macOS. These measurements exclude Android and SSH children and the menu bar.
+The socket suite exercises the Rust CLI and coordinator on disposable ledgers, including capacity persistence and offline restore. Set `DEVICE_LIBRARY_TEST_BIN` to an absolute path to run the same suite against a packaged binary. The macOS footprint script registers five fixture devices per run and reports medians from three coordinator runs and nine CLI invocations. It excludes Android and SSH children and the menu bar.
 
 ## Real-device acceptance on macOS
 

@@ -11,7 +11,7 @@
 "Coordinator refused: %@%@" = "Coordinator refused: %@%@";
 "Couldn’t load devices" = "Couldn’t load devices";
 "Device Library" = "Device Library";
-"Install device-library with pip, or set DEVICE_LIBRARY_CLI to its executable path, then restart the app." = "Install device-library with pip, or set DEVICE_LIBRARY_CLI to its executable path, then restart the app.";
+"Install Device Library from the macOS DMG, or set DEVICE_LIBRARY_CLI to the Rust executable and restart the app." = "Install Device Library from the macOS DMG, or set DEVICE_LIBRARY_CLI to the Rust executable and restart the app.";
 "Invalid CLI response: %@" = "Invalid CLI response: %@";
 "Local device" = "Local device";
 "Local emulator" = "Local emulator";
