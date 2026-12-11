@@ -3,7 +3,11 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/CLI%20%26%20coordinator-Rust-orange.svg)](rust/README.md)
 
-**多个 AI agent 在同一台机器上调试安卓时，会同时抢同一台设备、互相踩掉对方的会话。** device-library 是一个本地协调器，专门解决这个冲突：agent 借用设备、获得独占租约、直接操作、用完归还。
+**并行跑 Android 测试时，让每个任务独占一台设备。** 设备库给任务分配符合条件的空闲设备。都忙时，请求自动排队，有设备归还就接着跑。
+
+[![演示预览：登录和购物车任务分到不同设备，第三个任务排队并接手归还的模拟器](docs/media/device-library-preview.gif)](docs/media/device-library-demo.mp4)
+
+[观看 34 秒完整演示](docs/media/device-library-demo.mp4) · Pixel 7 真机与本地模拟器实录，中文旁白与画面说明。
 
 macOS CLI 和协调器使用 Rust 实现。CLI 可从 macOS 应用安装，也可从源码构建。借用方用租约授予的显式 selector（设备序列号/AVD 名）**直接用自己的 sim-use（默认）或 adb** 操作设备；协调器只负责借出、容量核算、归还交接和受限恢复，永不代理你的操作。
 

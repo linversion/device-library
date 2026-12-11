@@ -5,7 +5,11 @@
 
 English | [中文](README.zh-CN.md)
 
-**Multiple AI agents debugging Android on the same machine will grab the same device at the same time and stomp on each other's sessions.** device-library is a local coordinator that stops the fight: agents borrow a device, get an exclusive lease, work on it directly, and return it when done.
+**Run Android tests in parallel without two jobs driving the same screen.** Each job borrows an available device. When every matching device is busy, the request waits and picks up the next one returned.
+
+[![Demo preview showing two jobs on separate Android devices and a third waiting for the emulator](docs/media/device-library-preview-en.gif)](docs/media/device-library-demo-en.mp4)
+
+[Watch the 36-second demo](docs/media/device-library-demo-en.mp4) · Recorded on a Pixel 7 and a local Android emulator. English narration and captions.
 
 The macOS CLI and coordinator are implemented in Rust. Install the CLI from the macOS app or build it from source.
 Borrowers operate devices **directly with sim-use (default) or adb**, using the explicit selector granted by an active lease. The coordinator provides lending, capacity accounting, return handshakes and narrowly scoped recovery.
